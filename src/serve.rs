@@ -965,6 +965,8 @@ impl SearchServer {
             "/images" => self.images_html(&params),
             "/videos" => self.videos_html(&params),
             "/api/search" => self.api_search(&params),
+            "/api/site" => self.api_site(&params),
+            "/api/cached" => self.api_cached(&params),
             "/suggest" => self.suggest(&params),
             "/about" | "/stats" => {
                 let st = {
@@ -1201,6 +1203,87 @@ impl SearchServer {
             results.join(",")
         );
         Resp::json(200, payload)
+    }
+
+    /// `/api/site?host=`: what the index knows about one host
+    /// ([`crate::siteinfo::site_report`]). 404 `{"error":"not indexed"}` when
+    /// none of its pages is.
+    fn api_site(&self, params: &[(String, String)]) -> Resp {
+        let host = param(params, "host").unwrap_or("");
+        let report = {
+            let ix = self.index.lock().expect("index mutex");
+            crate::siteinfo::site_report(&ix, host)
+        };
+        let Some(r) = report else {
+            return Resp::json(404, "{\"error\":\"not indexed\"}".to_string());
+        };
+        let counts = |v: &[(String, usize)], key: &str| -> String {
+            v.iter()
+                .map(|(k, n)| format!("{{{}:{},\"count\":{n}}}", jq(key), jq(k)))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let pages: Vec<String> = r
+            .top_pages
+            .iter()
+            .map(|p| {
+                format!(
+                    "{{\"url\":{},\"title\":{},\"fetched_at\":{}}}",
+                    jq(&p.url),
+                    jq(&p.title),
+                    fmt_num(p.fetched_at)
+                )
+            })
+            .collect();
+        Resp::json(
+            200,
+            format!(
+                "{{\"host\":{},\"pages\":{},\"first_fetched\":{},\"last_fetched\":{},\
+\"authority\":{},\"languages\":[{}],\"top_pages\":[{}],\"inbound_links\":{},\
+\"linked_from\":[{}],\"outbound_links\":{},\"links_to\":[{}],\"partial\":{}}}",
+                jq(&r.host),
+                r.pages,
+                json_opt_num(r.first_fetched),
+                json_opt_num(r.last_fetched),
+                json_opt_num(r.authority.map(|a| (a * 1e6).round() / 1e6)),
+                counts(&r.languages, "lang"),
+                pages.join(","),
+                r.inbound_links,
+                counts(&r.linked_from, "host"),
+                r.outbound_links,
+                counts(&r.links_to, "host"),
+                r.partial
+            ),
+        )
+    }
+
+    /// `/api/cached?url=`: a page's text as it was crawled
+    /// ([`crate::siteinfo::cached_page`]), for a front-end that shows it
+    /// without sending the visitor to the site. 404 when the URL isn't indexed.
+    fn api_cached(&self, params: &[(String, String)]) -> Resp {
+        let url = param(params, "url").unwrap_or("");
+        let page = {
+            let ix = self.index.lock().expect("index mutex");
+            crate::siteinfo::cached_page(&ix, url)
+        };
+        let Some(c) = page else {
+            return Resp::json(404, "{\"error\":\"not indexed\"}".to_string());
+        };
+        Resp::json(
+            200,
+            format!(
+                "{{\"url\":{},\"title\":{},\"description\":{},\"text\":{},\"truncated\":{},\
+\"fetched_at\":{},\"lang\":{},\"content_type\":{}}}",
+                jq(&c.url),
+                jq(&c.title),
+                jq(&c.description),
+                jq(&c.text),
+                c.truncated,
+                fmt_num(c.fetched_at),
+                jq(&c.lang),
+                jq(&c.content_type)
+            ),
+        )
     }
 
     /// OpenSearch Suggestions typeahead: `q` is stripped then capped to the first
@@ -1487,6 +1570,29 @@ mod tests {
             },
         );
         SearchServer::new(Arc::new(Mutex::new(ix)), "http://localhost:8803")
+    }
+
+    #[test]
+    fn the_site_and_cached_apis_answer_from_the_index() {
+        let srv = server_with_docs();
+        let site = srv.route("GET", "/api/site?host=A");
+        assert_eq!(site.status, 200);
+        assert!(site.body.contains("\"host\":\"a\""), "{}", site.body);
+        assert!(site.body.contains("\"pages\":1"));
+        assert!(site
+            .body
+            .contains("\"top_pages\":[{\"url\":\"http://a/rust\""));
+        assert_eq!(srv.route("GET", "/api/site?host=zz").status, 404);
+        let cached = srv.route("GET", "/api/cached?url=http%3A%2F%2Fa%2Frust");
+        assert_eq!(cached.status, 200);
+        assert!(cached
+            .body
+            .contains("\"text\":\"learning rust programming today\""));
+        assert_eq!(
+            srv.route("GET", "/api/cached?url=http%3A%2F%2Fa%2Fnope")
+                .status,
+            404
+        );
     }
 
     #[test]

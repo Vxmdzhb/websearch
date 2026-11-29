@@ -44,6 +44,7 @@ pub mod robots;
 // alongside the blob `snapshot`/`restore` it sits beside.
 pub mod segindex;
 pub mod serve;
+pub mod siteinfo;
 pub mod ssrf;
 pub mod structured;
 pub mod suggest;

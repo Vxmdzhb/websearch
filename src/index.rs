@@ -705,6 +705,15 @@ impl Index {
         }
     }
 
+    /// Every link edge as `(source URL, target URL, in crawl scope)`, in no
+    /// particular order. "In scope" is the crawl's own flag (the target was
+    /// inside the crawl's domains), not "on the same host".
+    pub fn link_edges(&self) -> impl Iterator<Item = (&str, &str, bool)> {
+        self.links
+            .iter()
+            .map(|((src, dst), internal)| (src.as_str(), dst.as_str(), *internal))
+    }
+
     /// The document for `url`, if indexed.
     #[must_use]
     pub fn get_doc(&self, url: &str) -> Option<&Document> {
