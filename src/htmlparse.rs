@@ -41,6 +41,9 @@ use crate::structured::{
 };
 use crawlcore::json::{parse as json_parse, Value};
 
+/// The most embedded-resource addresses kept for [`Extracted::third_party_srcs`].
+const MAX_THIRD_PARTY_SRCS: usize = 64;
+
 /// One harvested `<img>` / JSON-LD `ImageObject` signal (src resolved by the
 /// crawler). Mirrors the Python `(raw_src, alt, title, context)` tuple.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -88,6 +91,12 @@ pub struct Extracted {
     pub state_blobs: Vec<String>,
     /// Recovered `<noscript>` text chunks (bounded).
     pub noscript_parts: Vec<String>,
+    /// How many `<script>` elements the page has, inline or not.
+    pub script_count: usize,
+    /// The raw `src` of external scripts and of `<iframe>`s, `<embed>`s and
+    /// `<object>`s, in document order (bounded): what [`crate::quality`]
+    /// checks for trackers and ads.
+    pub third_party_srcs: Vec<String>,
 }
 
 impl Extracted {
@@ -394,6 +403,16 @@ impl Parser {
         self.out.videos.push(v);
     }
 
+    /// Remember an embedded resource's address for the quality pass.
+    fn note_src(&mut self, src: &str) {
+        let src = src.trim();
+        if !src.is_empty() && self.out.third_party_srcs.len() < MAX_THIRD_PARTY_SRCS {
+            self.out
+                .third_party_srcs
+                .push(src.chars().take(512).collect());
+        }
+    }
+
     fn start_tag(&mut self, tag: &str, attrs: &[(String, String)]) {
         match tag {
             "html" => {
@@ -477,6 +496,7 @@ impl Parser {
             }
             "iframe" => {
                 let src = attr(attrs, "src").unwrap_or("").trim().to_string();
+                self.note_src(&src);
                 if !src.is_empty() {
                     let (player, watch) = classify_player(&src);
                     if let Some(pl) = player {
@@ -491,7 +511,23 @@ impl Parser {
                     }
                 }
             }
-            "script" => self.begin_script_capture(attrs),
+            "script" => {
+                self.out.script_count += 1;
+                if let Some(src) = attr(attrs, "src") {
+                    self.note_src(src);
+                }
+                self.begin_script_capture(attrs);
+            }
+            "embed" => {
+                if let Some(src) = attr(attrs, "src") {
+                    self.note_src(src);
+                }
+            }
+            "object" => {
+                if let Some(src) = attr(attrs, "data") {
+                    self.note_src(src);
+                }
+            }
             "noscript" => self.begin_capture(CapKind::Noscript, "noscript"),
             "link" => {
                 let rel = attr(attrs, "rel").unwrap_or("").to_lowercase();

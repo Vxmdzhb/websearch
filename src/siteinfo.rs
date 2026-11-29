@@ -47,6 +47,8 @@ pub struct SiteReport {
     pub last_fetched: Option<f64>,
     /// Cross-domain authority (0..1), when the ranking pass has run.
     pub authority: Option<f64>,
+    /// The mean page quality ([`crate::quality`]) of its measured pages.
+    pub quality: Option<f64>,
     /// Languages of its pages, most pages first.
     pub languages: Vec<(String, usize)>,
     /// Its best-ranked pages (internal PageRank, then incoming links).
@@ -121,6 +123,13 @@ pub fn site_report(ix: &Index, host: &str) -> Option<SiteReport> {
         }
     }
     let pages = docs.len();
+    let measured: Vec<f64> = docs
+        .iter()
+        .map(|d| d.quality)
+        .filter(|q| *q >= 0.0)
+        .collect();
+    let quality =
+        (!measured.is_empty()).then(|| measured.iter().sum::<f64>() / measured.len() as f64);
     docs.sort_by(|a, b| {
         b.rank
             .total_cmp(&a.rank)
@@ -171,6 +180,7 @@ pub fn site_report(ix: &Index, host: &str) -> Option<SiteReport> {
 
     Some(SiteReport {
         authority: ix.host_authority(&host),
+        quality,
         host,
         pages,
         first_fetched: first,

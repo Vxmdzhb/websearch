@@ -1239,13 +1239,14 @@ impl SearchServer {
             200,
             format!(
                 "{{\"host\":{},\"pages\":{},\"first_fetched\":{},\"last_fetched\":{},\
-\"authority\":{},\"languages\":[{}],\"top_pages\":[{}],\"inbound_links\":{},\
+\"authority\":{},\"quality\":{},\"languages\":[{}],\"top_pages\":[{}],\"inbound_links\":{},\
 \"linked_from\":[{}],\"outbound_links\":{},\"links_to\":[{}],\"partial\":{}}}",
                 jq(&r.host),
                 r.pages,
                 json_opt_num(r.first_fetched),
                 json_opt_num(r.last_fetched),
                 json_opt_num(r.authority.map(|a| (a * 1e6).round() / 1e6)),
+                json_opt_num(r.quality.map(|q| (q * 1e3).round() / 1e3)),
                 counts(&r.languages, "lang"),
                 pages.join(","),
                 r.inbound_links,

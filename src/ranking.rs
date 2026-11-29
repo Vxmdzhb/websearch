@@ -41,6 +41,11 @@ const K_PROX: f64 = 0.60;
 const K_QUALITY: f64 = 0.15;
 const OPTIC_BOOST: f64 = 0.80;
 const OPTIC_PENALTY: f64 = 1.50;
+/// `pin:host`: larger than any other part of a score can reach, so the
+/// pinned host's matches sort first, by their own score among themselves.
+const OPTIC_PIN: f64 = 1000.0;
+/// The most [`crate::quality`] takes off a page that is all trackers and ads.
+const K_CLEAN: f64 = 0.50;
 const FRESH_HALFLIFE_DAYS: f64 = 30.0;
 
 const CANDIDATE_CAP: usize = 400;
@@ -133,6 +138,18 @@ pub fn content_quality(body: &str) -> f64 {
         0.0
     } else {
         (n - 100) as f64 / 1100.0
+    }
+}
+
+/// The page-quality part of a score: 0 for a clean page, down to -K_CLEAN for
+/// one made of trackers and ads, and 0 when the page was never measured (an
+/// index crawled before the measure existed ranks exactly as it did).
+#[must_use]
+pub fn clean_bonus(quality: f64) -> f64 {
+    if quality < 0.0 {
+        0.0
+    } else {
+        K_CLEAN * (quality.min(1.0) - 1.0)
     }
 }
 
@@ -606,15 +623,18 @@ fn score_doc(dt: &DocTokens, q: &Query, now: f64, relevance: f64) -> f64 {
     let fresh = K_FRESH * freshness(doc.fetched_at, now);
     let prox_text = format!("{} . {}", doc.title, doc.body);
     let prox = K_PROX * proximity_bonus(&prox_text, &q.phrases, &q.highlight);
-    let quality = K_QUALITY * content_quality(&doc.body);
+    let quality = K_QUALITY * content_quality(&doc.body) + clean_bonus(doc.quality);
     let mut optic = 0.0;
-    if !q.boost.is_empty() || !q.penalize.is_empty() {
+    if !q.boost.is_empty() || !q.penalize.is_empty() || !q.pin.is_empty() {
         let host = doc.host.to_lowercase();
         if q.boost.contains(&host) {
             optic += OPTIC_BOOST;
         }
         if q.penalize.contains(&host) {
             optic -= OPTIC_PENALTY;
+        }
+        if q.pin.iter().any(|p| crate::query::host_in_site(&host, p)) {
+            optic += OPTIC_PIN;
         }
     }
     let _ = K_PR; // informational pagerank weight (exposed but not summed)
@@ -894,6 +914,56 @@ mod tests {
 
 #[cfg(test)]
 mod audit_regression {
+    #[test]
+    fn pin_puts_the_pinned_hosts_matches_first_and_quality_breaks_ties() {
+        use crate::index::{DocFields, Index};
+        let mut ix = Index::new();
+        let body = "gardening tomatoes basil ".repeat(60);
+        for (url, host, q) in [
+            ("http://big.example/tomatoes", "big.example", Some(0.1)),
+            ("http://small.example/tomatoes", "small.example", Some(1.0)),
+            (
+                "http://docs.pin.example/tomatoes",
+                "docs.pin.example",
+                Some(0.5),
+            ),
+        ] {
+            ix.upsert_document(
+                url,
+                DocFields {
+                    title: "Tomatoes",
+                    body: &body,
+                    host,
+                    lang: "en",
+                    http_status: 200,
+                    quality: q,
+                    ..DocFields::default()
+                },
+            );
+        }
+        ix.finalize();
+        let urls = |query: &str| -> Vec<String> {
+            search(&ix, query, &SearchOpts::default())
+                .results
+                .into_iter()
+                .map(|r| r.url)
+                .collect()
+        };
+        // Same text everywhere: the clean page ranks above the heavy one.
+        let plain = urls("tomatoes");
+        let pos = |u: &str| plain.iter().position(|x| x == u).unwrap();
+        assert!(
+            pos("http://small.example/tomatoes") < pos("http://big.example/tomatoes"),
+            "{plain:?}"
+        );
+        // pin: covers subdomains and wins over everything else.
+        assert_eq!(
+            urls("tomatoes pin:pin.example")[0],
+            "http://docs.pin.example/tomatoes"
+        );
+        assert!(clean_bonus(-1.0) == 0.0 && clean_bonus(1.0) == 0.0 && clean_bonus(0.0) < -0.4);
+    }
+
     use super::*;
 
     /// The window search exactly as it was written before the fix: for every hit,

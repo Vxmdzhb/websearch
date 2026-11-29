@@ -230,6 +230,8 @@ impl Record for IndexRecord {
                 w.str(&d.last_modified);
                 w.str(&d.content_type);
                 w.i64(d.simhash);
+                // Last, so a record written before it existed still decodes.
+                w.f64(d.quality);
                 // `incoming` / `rank` / `host_rank` deliberately absent: they are
                 // the `Rank` record. See the module docs.
             }
@@ -318,6 +320,12 @@ impl Record for IndexRecord {
                 last_modified: r.str()?,
                 content_type: r.str()?,
                 simhash: r.i64()?,
+                // Absent from records written before quality was measured.
+                quality: if r.is_at_end() {
+                    crate::index::QUALITY_UNKNOWN
+                } else {
+                    r.f64()?
+                },
             })),
             TAG_LINK => IndexRecord::Link {
                 src: r.str()?,
@@ -813,6 +821,7 @@ mod tests {
                 last_modified: "yesterday".into(),
                 content_type: "text/html".into(),
                 simhash: -42,
+                quality: 0.75,
             })),
             IndexRecord::Link {
                 src: "http://x/a".into(),
@@ -870,6 +879,22 @@ mod tests {
                 IndexRecord::decode(&buf).is_none(),
                 "trailing junk for {rec:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_doc_record_from_before_quality_decodes_as_unknown() {
+        let doc = Document {
+            url: "http://x/a".into(),
+            quality: 0.5,
+            ..Document::default()
+        };
+        let mut buf = Vec::new();
+        IndexRecord::Doc(Box::new(doc)).encode(&mut buf);
+        buf.truncate(buf.len() - 8);
+        match IndexRecord::decode(&buf) {
+            Some(IndexRecord::Doc(d)) => assert_eq!(d.quality, crate::index::QUALITY_UNKNOWN),
+            other => panic!("{other:?}"),
         }
     }
 

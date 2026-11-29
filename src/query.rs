@@ -23,6 +23,7 @@
 //! | `before:YYYY-MM-DD`, `after:` | crawl-date bounds |
 //! | `date:A..B` | both bounds at once |
 //! | `boost:host`, `penalize:host` | per-query ranking adjustments |
+//! | `pin:host` | that host's matching pages first |
 //!
 //! Two rules keep it predictable:
 //!
@@ -103,6 +104,8 @@ pub struct Query {
     pub boost: Vec<String>,
     /// `penalize:host` ranking optic.
     pub penalize: Vec<String>,
+    /// `pin:host`: that host's matching pages rank above every other result.
+    pub pin: Vec<String>,
 }
 
 impl Query {
@@ -140,6 +143,7 @@ pub fn host_in_site(host: &str, suffix: &str) -> bool {
 
 const OPERATORS: &[&str] = &[
     "site", "host", "lang", "filetype", "intitle", "before", "after", "date", "boost", "penalize",
+    "pin",
 ];
 
 /// Parse `YYYY-MM-DD` into UTC epoch seconds, or `None`.
@@ -247,13 +251,13 @@ fn apply_operator(q: &mut Query, key: &str, value: &str, negated: bool) {
                 }
             }
         }
-        "boost" | "penalize" => {
+        "boost" | "penalize" | "pin" => {
             let h = host_value(value);
             if !h.is_empty() {
-                if key == "boost" {
-                    q.boost.push(h);
-                } else {
-                    q.penalize.push(h);
+                match key.as_str() {
+                    "boost" => q.boost.push(h),
+                    "pin" => q.pin.push(h),
+                    _ => q.penalize.push(h),
                 }
             }
         }

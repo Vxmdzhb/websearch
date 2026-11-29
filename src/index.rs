@@ -48,7 +48,7 @@ pub fn content_hash(parts: &[&str]) -> String {
 }
 
 /// One indexed document.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Document {
     /// Stable rowid (assigned in insertion order, starting at 1).
     pub id: i64,
@@ -84,6 +84,10 @@ pub struct Document {
     pub content_type: String,
     /// 64-bit near-duplicate SimHash (stored signed).
     pub simhash: i64,
+    /// How clean the page is, 0..1 ([`crate::quality`]): trackers, ads,
+    /// script weight, text density. Negative when unknown (a page indexed
+    /// before the crawler measured it), which ranks as before.
+    pub quality: f64,
 }
 
 /// Fields for [`Index::upsert_document`] (mirrors the Python keyword args).
@@ -113,6 +117,9 @@ pub struct DocFields<'a> {
     pub content_type: &'a str,
     /// Signed 64-bit SimHash.
     pub simhash: i64,
+    /// The page's quality ([`crate::quality::page_quality`]); `None` when it
+    /// wasn't measured.
+    pub quality: Option<f64>,
 }
 
 /// Index statistics (the scalar + top-N breakdowns for the about/stats page).
@@ -536,6 +543,7 @@ impl Index {
             d.last_modified = f.last_modified.to_string();
             d.content_type = f.content_type.to_string();
             d.simhash = f.simhash;
+            d.quality = f.quality.unwrap_or(QUALITY_UNKNOWN);
             self.mark_doc(id);
             id
         } else {
@@ -565,6 +573,7 @@ impl Index {
                     last_modified: f.last_modified.to_string(),
                     content_type: f.content_type.to_string(),
                     simhash: f.simhash,
+                    quality: f.quality.unwrap_or(QUALITY_UNKNOWN),
                 },
             );
             self.url_to_id.insert(url.to_string(), id);
@@ -1242,6 +1251,7 @@ impl Index {
             w.str(&d.last_modified);
             w.str(&d.content_type);
             w.i64(d.simhash);
+            w.f64(d.quality);
         }
 
         let mut links: Vec<(&(String, String), &bool)> = self.links.iter().collect();
@@ -1303,7 +1313,9 @@ impl Index {
     #[must_use]
     pub fn restore(blob: &[u8]) -> Option<Index> {
         let mut r = Reader::new(blob);
-        if r.u8()? != INDEX_SNAPSHOT_VERSION {
+        // Version 1 had no `quality`; its pages read as "unknown".
+        let version = r.u8()?;
+        if version != INDEX_SNAPSHOT_VERSION && version != 1 {
             return None;
         }
         let mut ix = Index::new();
@@ -1329,6 +1341,11 @@ impl Index {
                 last_modified: r.str()?,
                 content_type: r.str()?,
                 simhash: r.i64()?,
+                quality: if version >= 2 {
+                    r.f64()?
+                } else {
+                    QUALITY_UNKNOWN
+                },
             };
             ix.url_to_id.insert(d.url.clone(), d.id);
             ix.docs.insert(d.id, d);
@@ -1467,7 +1484,10 @@ impl Index {
 /// Snapshot format version. Bump on any breaking change to the field layout so a
 /// blob written by an older build is rejected (returns `None`) rather than
 /// mis-decoded.
-const INDEX_SNAPSHOT_VERSION: u8 = 1;
+const INDEX_SNAPSHOT_VERSION: u8 = 2;
+
+/// [`Document::quality`] of a page that was never measured.
+pub const QUALITY_UNKNOWN: f64 = -1.0;
 
 /// A tiny, self-describing, append-only little-endian writer — the encoder half of
 /// the dependency-free snapshot codec (mirrors the `onioncrawler` store codec).
@@ -2151,6 +2171,37 @@ mod tests {
         // An empty index round-trips to an empty index.
         let empty = Index::new().snapshot();
         assert_eq!(Index::restore(&empty).unwrap().doc_count(), 0);
+    }
+
+    #[test]
+    fn quality_round_trips_and_a_version_1_blob_reads_as_unknown() {
+        let mut ix = Index::new();
+        ix.upsert_document(
+            "http://x/1",
+            DocFields {
+                title: "T",
+                host: "x",
+                quality: Some(0.625),
+                ..DocFields::default()
+            },
+        );
+        let blob = ix.snapshot();
+        let back = Index::restore(&blob).unwrap();
+        assert_eq!(back.get_doc("http://x/1").unwrap().quality, 0.625);
+
+        // The same index as version 1 wrote it: no quality after the simhash.
+        let q = 0.625f64.to_bits().to_le_bytes();
+        let at = blob.windows(8).position(|w| w == q).unwrap();
+        let mut v1 = blob[..at].to_vec();
+        v1.extend_from_slice(&blob[at + 8..]);
+        v1[0] = 1;
+        let old = Index::restore(&v1).unwrap();
+        assert_eq!(old.get_doc("http://x/1").unwrap().title, "T");
+        assert_eq!(old.get_doc("http://x/1").unwrap().quality, QUALITY_UNKNOWN);
+        // Unmeasured pages are written as unknown, not as 0.
+        let mut ix2 = Index::new();
+        ix2.upsert_document("http://y/", DocFields::default());
+        assert_eq!(ix2.get_doc("http://y/").unwrap().quality, QUALITY_UNKNOWN);
     }
 }
 

@@ -676,6 +676,8 @@ mod net_impl {
             // Python crawler — recover text; skip (don't fake) a scanned/encrypted
             // PDF that yields none; otherwise index it as a normal document, with a
             // title from the PDF `/Title`, else the URL filename, else the URL.
+            // The HTML's size, for the quality pass (0 for text that is not HTML).
+            let mut html_len = 0usize;
             let ex = if ctype == PDF_TYPE {
                 let text = pdftext::extract_text(&res.body, pdftext::DEFAULT_MAX_CHARS);
                 if text.is_empty() {
@@ -706,6 +708,7 @@ mod net_impl {
                 e
             } else {
                 let body_text = decode_body(&res.body, res.charset.as_deref());
+                html_len = body_text.len();
                 htmlparse::extract(&body_text)
             };
 
@@ -775,6 +778,8 @@ mod net_impl {
                     last_modified: &new_last_mod,
                     content_type: &ctype,
                     simhash: sim,
+                    quality: (html_len > 0)
+                        .then(|| crate::quality::page_quality(&ex, &host_field, html_len)),
                 },
             );
             // Store the harvested media verticals (metadata only — NO network I/O

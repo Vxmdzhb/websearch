@@ -42,6 +42,7 @@ pub mod robots;
 // segments plus a manifest over `crawlcore::segstore`, chosen with
 // `--store=segments`. Stdlib-only, so it builds in the default feature set
 // alongside the blob `snapshot`/`restore` it sits beside.
+pub mod quality;
 pub mod segindex;
 pub mod serve;
 pub mod siteinfo;
