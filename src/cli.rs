@@ -163,6 +163,9 @@ struct ServeArgs {
     verbose: bool,
     /// Persistence layout for `--db`.
     store: StoreKind,
+    /// Where `POST /api/seed` appends submitted URLs (the crawler's seed file);
+    /// `None` turns the endpoint off.
+    seed_inbox: Option<String>,
 }
 
 /// `stats` — print index statistics.
@@ -481,6 +484,7 @@ fn parse_serve(toks: &[String]) -> Result<ServeArgs, CliError> {
         site_name: None,
         verbose: false,
         store: StoreKind::default(),
+        seed_inbox: None,
     };
     let mut i = 0;
     while i < toks.len() {
@@ -505,6 +509,10 @@ fn parse_serve(toks: &[String]) -> Result<ServeArgs, CliError> {
             "--site-name" => {
                 i += 1;
                 a.site_name = Some(need(toks, i, "--site-name")?.to_string());
+            }
+            "--seed-inbox" => {
+                i += 1;
+                a.seed_inbox = Some(need(toks, i, "--seed-inbox")?.to_string());
             }
             "--store" => {
                 i += 1;
@@ -1015,6 +1023,9 @@ async fn run_serve(a: ServeArgs) -> ExitCode {
     if let Some(name) = a.site_name.as_deref() {
         server = server.with_site_name(name);
     }
+    if let Some(inbox) = a.seed_inbox.as_deref() {
+        server = server.with_seed_inbox(inbox);
+    }
     let server = Arc::new(server);
     let addr = format!("{}:{}", a.host, a.port);
     let listener = match TcpListener::bind(&addr).await {
@@ -1203,6 +1214,8 @@ options:
   --port PORT      bind port (default: 8803)
   --base-url URL   self-describing base URL (default: http://<host>:<port>)
   --site-name NAME name shown by browsers adding this engine (default: astrx search)
+  --seed-inbox FILE let POST /api/seed?url=... append URLs to FILE (the crawler's
+                   --seeds file); off without it
   --verbose        log the bound address, and one access line per request, to stderr
   --log-format FMT log as 'text' (default, human) or 'json' (one object per line)
 "

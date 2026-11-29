@@ -75,6 +75,9 @@ const IMAGE_LIMIT: usize = 30;
 /// (Python `SUGGEST_MAX_QUERY`).
 const SUGGEST_MAX_QUERY: usize = 128;
 
+/// The most URLs one `POST /api/seed` takes.
+const SEED_BATCH_MAX: usize = 100;
+
 /// HTML-escape (`&`,`<`,`>`,`"`,`'`) — Python `html.escape(quote=True)`.
 #[must_use]
 pub fn esc(s: &str) -> String {
@@ -838,6 +841,7 @@ pub struct SearchServer {
     site_name: String,
     source: Option<(String, bool)>,
     publication: crawlcore::storefile::SnapshotReader,
+    seed_inbox: Option<std::path::PathBuf>,
 }
 
 /// The site name used when the operator has not set one.
@@ -870,7 +874,16 @@ impl SearchServer {
             site_name: DEFAULT_SITE_NAME.to_string(),
             source: None,
             publication: Default::default(),
+            seed_inbox: None,
         }
+    }
+
+    /// Let `POST /api/seed` append submitted URLs to `path`, the file the
+    /// crawler reads its seeds from (`crawl --seeds`).
+    #[must_use]
+    pub fn with_seed_inbox(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.seed_inbox = Some(path.into());
+        self
     }
 
     /// Refresh from an atomically published blob or segmented store.
@@ -927,6 +940,7 @@ impl SearchServer {
             site_name: DEFAULT_SITE_NAME.to_string(),
             source: None,
             publication: Default::default(),
+            seed_inbox: None,
         }
     }
 
@@ -943,6 +957,12 @@ impl SearchServer {
     /// request target (`path?query`).
     #[must_use]
     pub fn route(&self, method: &str, target: &str) -> Resp {
+        if method == "POST" {
+            let s = urlsplit(target, "");
+            if s.path == "/api/seed" {
+                return self.api_seed(&parse_qsl(&s.query, true));
+            }
+        }
         if method != "GET" && method != "HEAD" {
             return Resp::text(405, "method not allowed");
         }
@@ -966,6 +986,7 @@ impl SearchServer {
             "/videos" => self.videos_html(&params),
             "/api/search" => self.api_search(&params),
             "/api/site" => self.api_site(&params),
+            "/api/explore" => self.api_explore(&params),
             "/api/cached" => self.api_cached(&params),
             "/suggest" => self.suggest(&params),
             "/about" | "/stats" => {
@@ -1255,6 +1276,79 @@ impl SearchServer {
                 counts(&r.links_to, "host"),
                 r.partial
             ),
+        )
+    }
+
+    /// `POST /api/seed?url=…[&url=…]`: queue sites for the crawler, by
+    /// appending them to the seed file it reads (`--seed-inbox`). Each URL is
+    /// canonicalised and must be http(s); one already in the file is
+    /// "known"; the answer lists which were queued, known and refused. 404
+    /// when the server has no seed inbox, 507 when the file is full.
+    fn api_seed(&self, params: &[(String, String)]) -> Resp {
+        let Some(path) = &self.seed_inbox else {
+            return Resp::json(404, "{\"error\":\"seeding is off\"}".to_string());
+        };
+        let urls: Vec<&str> = params
+            .iter()
+            .filter(|(k, _)| k == "url")
+            .map(|(_, v)| v.as_str())
+            .take(SEED_BATCH_MAX)
+            .collect();
+        match crate::siteinfo::append_seeds(path, &urls) {
+            Ok(out) => {
+                let list = |v: &[String]| v.iter().map(|u| jq(u)).collect::<Vec<_>>().join(",");
+                Resp::json(
+                    200,
+                    format!(
+                        "{{\"queued\":[{}],\"known\":[{}],\"refused\":[{}]}}",
+                        list(&out.queued),
+                        list(&out.known),
+                        list(&out.refused)
+                    ),
+                )
+            }
+            Err(crate::siteinfo::SeedError::Full) => {
+                Resp::json(507, "{\"error\":\"the seed file is full\"}".to_string())
+            }
+            Err(crate::siteinfo::SeedError::Io(_)) => Resp::json(
+                500,
+                "{\"error\":\"cannot write the seed file\"}".to_string(),
+            ),
+        }
+    }
+
+    /// `/api/explore?n=&seed=`: a random sample of the index's sites, small
+    /// and clean ones first ([`crate::siteinfo::explore`]). The same seed
+    /// gives the same sample.
+    fn api_explore(&self, params: &[(String, String)]) -> Resp {
+        let n = param(params, "n")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(24)
+            .clamp(1, 100);
+        let seed = param(params, "seed")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let sites = {
+            let ix = self.index.lock().expect("index mutex");
+            crate::siteinfo::explore(&ix, n, seed)
+        };
+        let rows: Vec<String> = sites
+            .iter()
+            .map(|e| {
+                format!(
+                    "{{\"host\":{},\"url\":{},\"title\":{},\"description\":{},\"pages\":{},\"quality\":{}}}",
+                    jq(&e.host),
+                    jq(&e.url),
+                    jq(&e.title),
+                    jq(&e.description),
+                    e.pages,
+                    json_opt_num(e.quality.map(|q| (q * 1e3).round() / 1e3))
+                )
+            })
+            .collect();
+        Resp::json(
+            200,
+            format!("{{\"seed\":{seed},\"sites\":[{}]}}", rows.join(",")),
         )
     }
 
@@ -1571,6 +1665,51 @@ mod tests {
             },
         );
         SearchServer::new(Arc::new(Mutex::new(ix)), "http://localhost:8803")
+    }
+
+    #[test]
+    fn seeding_needs_an_inbox_and_post_and_explore_samples_sites() {
+        let srv = server_with_docs();
+        assert_eq!(
+            srv.route("POST", "/api/seed?url=https%3A%2F%2Fx.example%2F")
+                .status,
+            404
+        );
+        let dir = std::env::temp_dir().join(format!("ws-seed-route-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("seeds.txt");
+        let srv = server_with_docs().with_seed_inbox(&f);
+        let r = srv.route(
+            "POST",
+            "/api/seed?url=https%3A%2F%2Fx.example%2F&url=javascript%3Ax",
+        );
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert!(
+            r.body.contains("\"queued\":[\"https://x.example/\"]"),
+            "{}",
+            r.body
+        );
+        assert!(
+            r.body.contains("\"refused\":[\"javascript:x\"]"),
+            "{}",
+            r.body
+        );
+        // GET never writes.
+        assert_eq!(
+            srv.route("GET", "/api/seed?url=https%3A%2F%2Fy.example%2F")
+                .status,
+            404
+        );
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "https://x.example/\n");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let ex = srv.route("GET", "/api/explore?n=5&seed=3");
+        assert_eq!(ex.status, 200);
+        assert!(
+            ex.body.starts_with("{\"seed\":3,\"sites\":[{\"host\":"),
+            "{}",
+            ex.body
+        );
     }
 
     #[test]
