@@ -842,6 +842,13 @@ pub struct SearchServer {
     source: Option<(String, bool)>,
     publication: crawlcore::storefile::SnapshotReader,
     seed_inbox: Option<std::path::PathBuf>,
+    /// The secret seed this install signs exchange batches with.
+    exchange_key: Option<[u8; 32]>,
+    /// Where `exchange pull` keeps what peers sent.
+    peer_dir: Option<std::path::PathBuf>,
+    /// The documents merged in from peers (address → peer name) and the
+    /// peer stores' revision they came from.
+    peers: Arc<Mutex<(String, std::collections::HashMap<String, String>)>>,
 }
 
 /// The site name used when the operator has not set one.
@@ -875,6 +882,9 @@ impl SearchServer {
             source: None,
             publication: Default::default(),
             seed_inbox: None,
+            exchange_key: None,
+            peer_dir: None,
+            peers: Arc::default(),
         }
     }
 
@@ -886,6 +896,22 @@ impl SearchServer {
         self
     }
 
+    /// Publish signed batches of this install's own documents at
+    /// `/api/exchange`, signed with the secret `seed` (see [`crate::exchange`]).
+    #[must_use]
+    pub fn with_exchange_key(mut self, seed: [u8; 32]) -> Self {
+        self.exchange_key = Some(seed);
+        self
+    }
+
+    /// Search what peers sent (the stores `exchange pull` keeps in `dir`)
+    /// beside this install's own documents.
+    #[must_use]
+    pub fn with_peer_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.peer_dir = Some(dir.into());
+        self
+    }
+
     /// Refresh from an atomically published blob or segmented store.
     #[must_use]
     pub fn with_store_path(mut self, path: impl Into<String>, segmented: bool) -> Self {
@@ -894,17 +920,36 @@ impl SearchServer {
     }
 
     fn refresh(&self) -> std::io::Result<()> {
-        if let Some((path, segmented)) = &self.source {
-            let mut current = self.index.lock().expect("index mutex");
-            self.publication.refresh(path, &mut *current, |p| {
-                if *segmented {
-                    crate::segindex::SegmentedIndex::read_snapshot(p)
-                        .map_err(|e| std::io::Error::other(crate::segindex::describe(&e)))
-                } else {
-                    Index::restore(&std::fs::read(p)?)
-                        .ok_or_else(|| std::io::Error::other("invalid index snapshot"))
+        let Some((path, segmented)) = &self.source else {
+            return Ok(());
+        };
+        let load = |p: &std::path::Path| -> std::io::Result<Index> {
+            if *segmented {
+                crate::segindex::SegmentedIndex::read_snapshot(p)
+                    .map_err(|e| std::io::Error::other(crate::segindex::describe(&e)))
+            } else {
+                Index::restore(&std::fs::read(p)?)
+                    .ok_or_else(|| std::io::Error::other("invalid index snapshot"))
+            }
+        };
+        let mut current = self.index.lock().expect("index mutex");
+        let replaced = std::cell::Cell::new(false);
+        self.publication.refresh(path, &mut *current, |p| {
+            replaced.set(true);
+            load(p)
+        })?;
+        if let Some(dir) = &self.peer_dir {
+            // Peers' documents go into the same index, so a change on either
+            // side means reloading ours and merging theirs again.
+            let rev = crate::exchange::peers_revision(dir);
+            let mut peers = self.peers.lock().expect("peers mutex");
+            if replaced.get() || peers.0 != rev {
+                if !replaced.get() && !peers.1.is_empty() {
+                    *current = load(std::path::Path::new(path))?;
                 }
-            })?;
+                let from = crate::exchange::merge_peers(dir, &mut current);
+                *peers = (rev, from);
+            }
         }
         Ok(())
     }
@@ -941,6 +986,9 @@ impl SearchServer {
             source: None,
             publication: Default::default(),
             seed_inbox: None,
+            exchange_key: None,
+            peer_dir: None,
+            peers: Arc::default(),
         }
     }
 
@@ -985,6 +1033,8 @@ impl SearchServer {
             "/images" => self.images_html(&params),
             "/videos" => self.videos_html(&params),
             "/api/search" => self.api_search(&params),
+            "/api/exchange" => self.api_exchange(&params),
+            "/api/exchange/status" => self.api_exchange_status(),
             "/api/site" => self.api_site(&params),
             "/api/explore" => self.api_explore(&params),
             "/api/cached" => self.api_cached(&params),
@@ -1163,6 +1213,77 @@ impl SearchServer {
         )
     }
 
+    /// `GET /api/exchange?since=&limit=` — a signed batch of this install's own
+    /// documents fetched after `since` (see [`crate::exchange`]). 404 unless
+    /// the server has an exchange key.
+    fn api_exchange(&self, params: &[(String, String)]) -> Resp {
+        let Some(seed) = &self.exchange_key else {
+            return Resp::text(404, "this install does not publish its index");
+        };
+        let since = param(params, "since")
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let limit = param(params, "limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(crate::exchange::MAX_BATCH_DOCS);
+        let skip: std::collections::HashSet<String> = self
+            .peers
+            .lock()
+            .expect("peers mutex")
+            .1
+            .keys()
+            .cloned()
+            .collect();
+        let ix = self.index.lock().expect("index mutex");
+        let created = now_secs() as u64;
+        Resp::text(
+            200,
+            &crate::exchange::export(&ix, seed, since, limit, &skip, created),
+        )
+    }
+
+    /// `GET /api/exchange/status` — this install's public key (when it
+    /// publishes) and what it has pulled from each peer.
+    fn api_exchange_status(&self) -> Resp {
+        let key = self.exchange_key.map_or_else(
+            || "null".to_string(),
+            |s| {
+                jq(&crawlcore::hash::to_hex(&crawlcore::ed25519::public_key(
+                    &s,
+                )))
+            },
+        );
+        let peers: Vec<String> = self
+            .peer_dir
+            .as_ref()
+            .map(|d| crate::exchange::stored_peers(d))
+            .unwrap_or_default()
+            .iter()
+            .map(|(k, st, _)| {
+                format!(
+                    "{{\"name\":{},\"key\":{},\"url\":{},\"docs\":{},\"last_try\":{},\"last_ok\":{},\"last_error\":{}}}",
+                    jq(&st.name),
+                    jq(k),
+                    jq(&st.url),
+                    st.docs,
+                    st.last_try,
+                    st.last_ok,
+                    jq(&st.last_error)
+                )
+            })
+            .collect();
+        Resp::json(
+            200,
+            format!(
+                "{{\"publishing\":{},\"key\":{key},\"pulling\":{},\"peers\":[{}]}}",
+                self.exchange_key.is_some(),
+                self.peer_dir.is_some(),
+                peers.join(",")
+            ),
+        )
+    }
+
     fn api_search(&self, params: &[(String, String)]) -> Resp {
         let (q, mut page) = Self::query_and_page(params);
         let mut page_size = PAGE_SIZE;
@@ -1198,7 +1319,21 @@ impl SearchServer {
         let (resp, elapsed) = self.timed_search(&q, &opts);
         let parsed = &resp.query;
         let phrases: Vec<String> = parsed.phrases.iter().map(|p| json_str_array(p)).collect();
-        let results: Vec<String> = resp.results.iter().map(result_json).collect();
+        let from = self.peers.lock().expect("peers mutex");
+        let results: Vec<String> = resp
+            .results
+            .iter()
+            .map(|r| {
+                let json = result_json(r);
+                // only a peer's document says where it came from, so our own
+                // results stay exactly as before
+                match from.1.get(&r.url) {
+                    Some(peer) => format!("{},\"peer\":{}}}", &json[..json.len() - 1], jq(peer)),
+                    None => json,
+                }
+            })
+            .collect();
+        drop(from);
         let payload = format!(
             "{{\"query\":{},\"parsed\":{{\"optional\":{},\"required\":{},\"excluded\":{},\
 \"phrases\":[{}],\"intitle\":{},\"site\":{},\"not_site\":{},\"lang\":{},\"filetype\":{},\
@@ -2604,6 +2739,115 @@ href='/search?q=rust&amp;format=atom'>"
         assert!(!atom.contains("&#x27;"));
         assert!(atom.contains("<id>http://x.example/p?a=1&amp;b=2</id>"));
     }
+    #[test]
+    fn two_installs_exchange_their_indexes() {
+        use crate::exchange;
+        let base = std::env::temp_dir().join(format!("web-exchange-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let doc = |ix: &mut Index, url: &str, text: &str, t: f64| {
+            ix.upsert_document(
+                url,
+                DocFields {
+                    title: text,
+                    body: text,
+                    host: url.split('/').nth(2).unwrap_or(""),
+                    fetched_at: t,
+                    http_status: 200,
+                    ..DocFields::default()
+                },
+            );
+        };
+        // install A publishes; B pulls from A and searches both
+        let seed_a = crawlcore::hash::sha256(b"install a");
+        let mut a_ix = Index::new();
+        doc(
+            &mut a_ix,
+            "https://a.example/lighthouse",
+            "lighthouse keeper diary",
+            10.0,
+        );
+        doc(
+            &mut a_ix,
+            "https://shared.example/",
+            "harbour map from a",
+            11.0,
+        );
+        let a_path = base.join("a.db");
+        crawlcore::atomicfile::write_atomic(&a_path, &a_ix.snapshot()).unwrap();
+        let a = SearchServer::new(Arc::new(Mutex::new(Index::new())), "")
+            .with_store_path(a_path.to_str().unwrap(), false)
+            .with_exchange_key(seed_a);
+        let status = a.route("GET", "/api/exchange/status").body;
+        let key_a = crawlcore::hash::to_hex(&crawlcore::ed25519::public_key(&seed_a));
+        assert!(
+            status.contains(&format!("\"publishing\":true,\"key\":\"{key_a}\"")),
+            "{status}"
+        );
+
+        let mut b_ix = Index::new();
+        doc(
+            &mut b_ix,
+            "https://shared.example/",
+            "harbour map from b",
+            12.0,
+        );
+        let b_path = base.join("b.db");
+        crawlcore::atomicfile::write_atomic(&b_path, &b_ix.snapshot()).unwrap();
+        let peers = base.join("peers");
+        let list = exchange::parse_peers(&format!("{key_a} http://installa.onion Install A")).0;
+        let fetch = |url: &str| -> Result<String, String> {
+            let target = url.strip_prefix("http://installa.onion").unwrap();
+            let r = a.route("GET", target);
+            if r.status == 200 {
+                Ok(r.body)
+            } else {
+                Err(format!("HTTP {}", r.status))
+            }
+        };
+        let reports = exchange::pull(&peers, &list, 5, 100, &fetch);
+        assert_eq!((reports[0].docs, reports[0].error.as_str()), (2, ""));
+
+        let b = SearchServer::new(Arc::new(Mutex::new(Index::new())), "")
+            .with_store_path(b_path.to_str().unwrap(), false)
+            .with_peer_dir(&peers);
+        let r = b.route("GET", "/api/search?q=lighthouse").body;
+        assert!(
+            r.contains("https://a.example/lighthouse") && r.contains("\"peer\":\"Install A\""),
+            "{r}"
+        );
+        // our own copy of an address wins, and isn't marked
+        let r = b.route("GET", "/api/search?q=harbour").body;
+        assert!(
+            r.contains("harbour map from b") && !r.contains("from a") && !r.contains("\"peer\""),
+            "{r}"
+        );
+        // B doesn't publish, and wouldn't pass A's documents on
+        assert_eq!(b.route("GET", "/api/exchange").status, 404);
+        let b2 = SearchServer::new(Arc::new(Mutex::new(Index::new())), "")
+            .with_store_path(b_path.to_str().unwrap(), false)
+            .with_peer_dir(&peers)
+            .with_exchange_key(crawlcore::hash::sha256(b"install b"));
+        let _ = b2.route("GET", "/healthz");
+        let batch = b2.route("GET", "/api/exchange?since=0").body;
+        assert!(
+            batch.contains("count 1\n") && !batch.contains("lighthouse"),
+            "{batch}"
+        );
+        let st = b.route("GET", "/api/exchange/status").body;
+        assert!(
+            st.contains("\"publishing\":false,\"key\":null,\"pulling\":true")
+                && st.contains("\"name\":\"Install A\",")
+                && st.contains("\"docs\":2,"),
+            "{st}"
+        );
+        // A drops out of the list: B forgets its documents at the next refresh
+        exchange::pull(&peers, &[], 5, 200, &fetch);
+        let r = b.route("GET", "/api/search?q=lighthouse").body;
+        assert!(!r.contains("a.example"), "{r}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn running_reader_adopts_blob_and_segment_publications() {
         for segmented in [false, true] {

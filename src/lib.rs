@@ -25,6 +25,7 @@ pub mod atom;
 pub mod canonical;
 pub mod crawler;
 pub mod dedup;
+pub mod exchange;
 pub mod federation;
 pub mod frontier;
 pub mod htmlparse;

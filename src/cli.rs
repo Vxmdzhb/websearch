@@ -104,6 +104,25 @@ enum Command {
     Serve(ServeArgs),
     Stats(StatsArgs),
     Backup(BackupArgs),
+    Exchange(ExchangeArgs),
+}
+
+/// `exchange` — keys and pulls for index exchange (see [`crate::exchange`]).
+#[derive(Debug, PartialEq)]
+enum ExchangeArgs {
+    /// `exchange keygen --out FILE`: a new secret key, its public key printed.
+    Keygen { out: String },
+    /// `exchange key --key FILE`: print the public key of a key file.
+    Key { key: String },
+    /// `exchange pull --dir DIR --peers FILE [--proxy HOST:PORT]
+    /// [--max-batches N] [--timeout SECS]`.
+    Pull {
+        dir: String,
+        peers: String,
+        proxy: Option<String>,
+        max_batches: usize,
+        timeout: f64,
+    },
 }
 
 /// `crawl` — mirrors the Python `crawl` subparser (names + defaults).
@@ -166,6 +185,10 @@ struct ServeArgs {
     /// Where `POST /api/seed` appends submitted URLs (the crawler's seed file);
     /// `None` turns the endpoint off.
     seed_inbox: Option<String>,
+    /// The key exchange batches are signed with; `None` publishes nothing.
+    exchange_key: Option<String>,
+    /// Where `exchange pull` keeps peers' documents; `None` searches only ours.
+    peer_dir: Option<String>,
 }
 
 /// `stats` — print index statistics.
@@ -256,6 +279,7 @@ async fn dispatch(cmd: Command) -> ExitCode {
         Command::Serve(a) => run_serve(a).await,
         Command::Stats(a) => run_stats(&a),
         Command::Backup(a) => run_backup(&a),
+        Command::Exchange(a) => run_exchange(&a),
     }
 }
 
@@ -339,6 +363,7 @@ fn parse_args(argv: &[String]) -> Result<Command, CliError> {
         "serve" => parse_serve(rest).map(Command::Serve),
         "stats" => parse_stats(rest).map(Command::Stats),
         "backup" => parse_backup(rest).map(Command::Backup),
+        "exchange" => parse_exchange(rest).map(Command::Exchange),
         "-h" | "--help" | "help" => Err(CliError::Help(top_help())),
         other => Err(CliError::Usage(format!(
             "error: unknown command {other:?}\n\n{}",
@@ -485,6 +510,8 @@ fn parse_serve(toks: &[String]) -> Result<ServeArgs, CliError> {
         verbose: false,
         store: StoreKind::default(),
         seed_inbox: None,
+        exchange_key: None,
+        peer_dir: None,
     };
     let mut i = 0;
     while i < toks.len() {
@@ -514,6 +541,14 @@ fn parse_serve(toks: &[String]) -> Result<ServeArgs, CliError> {
                 i += 1;
                 a.seed_inbox = Some(need(toks, i, "--seed-inbox")?.to_string());
             }
+            "--exchange-key" => {
+                i += 1;
+                a.exchange_key = Some(need(toks, i, "--exchange-key")?.to_string());
+            }
+            "--peer-dir" => {
+                i += 1;
+                a.peer_dir = Some(need(toks, i, "--peer-dir")?.to_string());
+            }
             "--store" => {
                 i += 1;
                 a.store = StoreKind::parse(need(toks, i, "--store")?, "--store")?;
@@ -533,6 +568,198 @@ fn parse_serve(toks: &[String]) -> Result<ServeArgs, CliError> {
         i += 1;
     }
     Ok(a)
+}
+
+fn parse_exchange(toks: &[String]) -> Result<ExchangeArgs, CliError> {
+    let Some(sub) = toks.first() else {
+        return Err(CliError::Usage(format!(
+            "error: `exchange` needs keygen, key or pull\n\n{}",
+            exchange_help()
+        )));
+    };
+    let mut out = None;
+    let mut key = None;
+    let mut dir = None;
+    let mut peers = None;
+    let mut proxy = None;
+    let mut max_batches = 20;
+    let mut timeout = 120.0;
+    let mut i = 1;
+    while i < toks.len() {
+        match toks[i].as_str() {
+            "-h" | "--help" => return Err(CliError::Help(exchange_help())),
+            "--out" => {
+                i += 1;
+                out = Some(need(toks, i, "--out")?.to_string());
+            }
+            "--key" => {
+                i += 1;
+                key = Some(need(toks, i, "--key")?.to_string());
+            }
+            "--dir" => {
+                i += 1;
+                dir = Some(need(toks, i, "--dir")?.to_string());
+            }
+            "--peers" => {
+                i += 1;
+                peers = Some(need(toks, i, "--peers")?.to_string());
+            }
+            "--proxy" => {
+                i += 1;
+                proxy = Some(need(toks, i, "--proxy")?.to_string());
+            }
+            "--max-batches" => {
+                i += 1;
+                max_batches = parse_usize(need(toks, i, "--max-batches")?, "--max-batches")?;
+            }
+            "--timeout" => {
+                i += 1;
+                timeout = parse_f64(need(toks, i, "--timeout")?, "--timeout")?;
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "error: unexpected argument {other:?} for `exchange {sub}`"
+                )))
+            }
+        }
+        i += 1;
+    }
+    let missing = |flag: &str| CliError::Usage(format!("error: `exchange {sub}` needs {flag}"));
+    match sub.as_str() {
+        "keygen" => Ok(ExchangeArgs::Keygen {
+            out: out.ok_or_else(|| missing("--out FILE"))?,
+        }),
+        "key" => Ok(ExchangeArgs::Key {
+            key: key.ok_or_else(|| missing("--key FILE"))?,
+        }),
+        "pull" => Ok(ExchangeArgs::Pull {
+            dir: dir.ok_or_else(|| missing("--dir DIR"))?,
+            peers: peers.ok_or_else(|| missing("--peers FILE"))?,
+            proxy,
+            max_batches: max_batches.max(1),
+            timeout: if timeout.is_finite() && timeout > 0.0 {
+                timeout
+            } else {
+                120.0
+            },
+        }),
+        "-h" | "--help" => Err(CliError::Help(exchange_help())),
+        other => Err(CliError::Usage(format!(
+            "error: unknown exchange command {other:?}\n\n{}",
+            exchange_help()
+        ))),
+    }
+}
+
+fn run_exchange(a: &ExchangeArgs) -> ExitCode {
+    use crate::exchange;
+    match a {
+        ExchangeArgs::Keygen { out } => {
+            if Path::new(out).exists() {
+                eprintln!("error: {out} exists; a key is not overwritten");
+                return ExitCode::from(1);
+            }
+            let seed = match exchange::new_seed() {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let public = crawlcore::ed25519::public_key(&seed);
+            let text = format!(
+                "# websearch exchange key: keep it secret. Public key:\n# {}\n{}\n",
+                crawlcore::hash::to_hex(&public),
+                crawlcore::hash::to_hex(&seed)
+            );
+            let written = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode_private()
+                .open(out)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
+            if let Err(e) = written {
+                eprintln!("error: cannot write {out}: {e}");
+                return ExitCode::from(1);
+            }
+            println!("{}", crawlcore::hash::to_hex(&public));
+            ExitCode::from(0)
+        }
+        ExchangeArgs::Key { key } => match exchange::read_key(Path::new(key)) {
+            Ok(seed) => {
+                println!(
+                    "{}",
+                    crawlcore::hash::to_hex(&crawlcore::ed25519::public_key(&seed))
+                );
+                ExitCode::from(0)
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            }
+        },
+        ExchangeArgs::Pull {
+            dir,
+            peers,
+            proxy,
+            max_batches,
+            timeout,
+        } => {
+            let text = match std::fs::read_to_string(peers) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("error: cannot read {peers}: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let (list, errors) = exchange::parse_peers(&text);
+            for e in &errors {
+                eprintln!("warning: {peers}: {e}");
+            }
+            let timeout = std::time::Duration::from_secs_f64(*timeout);
+            let fetch = |url: &str| exchange::http_get(url, proxy.as_deref(), timeout);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let reports = exchange::pull(Path::new(dir), &list, *max_batches, now, &fetch);
+            let mut failed = 0;
+            for r in &reports {
+                if r.error.is_empty() {
+                    println!(
+                        "[exchange] {}: {} batch(es), {} document(s)",
+                        r.name, r.batches, r.docs
+                    );
+                } else {
+                    failed += 1;
+                    println!(
+                        "[exchange] {}: {} batch(es), {} document(s); stopped: {}",
+                        r.name, r.batches, r.docs, r.error
+                    );
+                }
+            }
+            if reports.is_empty() {
+                println!("[exchange] no peers listed");
+            }
+            ExitCode::from(u8::from(failed > 0 && failed == reports.len()))
+        }
+    }
+}
+
+/// Owner-only permissions for a new key file.
+trait PrivateMode {
+    fn mode_private(&mut self) -> &mut Self;
+}
+
+impl PrivateMode for std::fs::OpenOptions {
+    #[cfg(unix)]
+    fn mode_private(&mut self) -> &mut Self {
+        use std::os::unix::fs::OpenOptionsExt;
+        self.mode(0o600)
+    }
+    #[cfg(not(unix))]
+    fn mode_private(&mut self) -> &mut Self {
+        self
+    }
 }
 
 fn parse_stats(toks: &[String]) -> Result<StatsArgs, CliError> {
@@ -1026,6 +1253,24 @@ async fn run_serve(a: ServeArgs) -> ExitCode {
     if let Some(inbox) = a.seed_inbox.as_deref() {
         server = server.with_seed_inbox(inbox);
     }
+    if let Some(path) = a.exchange_key.as_deref() {
+        match crate::exchange::read_key(Path::new(path)) {
+            Ok(seed) => {
+                println!(
+                    "publishing the index for exchange, key {}",
+                    crawlcore::hash::to_hex(&crawlcore::ed25519::public_key(&seed))
+                );
+                server = server.with_exchange_key(seed);
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if let Some(dir) = a.peer_dir.as_deref() {
+        server = server.with_peer_dir(dir);
+    }
     let server = Arc::new(server);
     let addr = format!("{}:{}", a.host, a.port);
     let listener = match TcpListener::bind(&addr).await {
@@ -1148,6 +1393,7 @@ commands:
   serve    serve the no-JS search UI + JSON API
   stats    print index statistics
   backup   write a fresh snapshot of the index database
+  exchange keys and pulls for sharing an index with trusted installs
 
 Run `{PROG} <command> --help` for per-command options.
 "
@@ -1216,8 +1462,34 @@ options:
   --site-name NAME name shown by browsers adding this engine (default: astrx search)
   --seed-inbox FILE let POST /api/seed?url=... append URLs to FILE (the crawler's
                    --seeds file); off without it
+  --exchange-key FILE publish signed batches of this index at /api/exchange,
+                   signed with the key in FILE (`exchange keygen`); off without it
+  --peer-dir DIR   also search what `exchange pull --dir DIR` took from peers
   --verbose        log the bound address, and one access line per request, to stderr
   --log-format FMT log as 'text' (default, human) or 'json' (one object per line)
+"
+    )
+}
+
+fn exchange_help() -> String {
+    format!(
+        "\
+usage: {PROG} exchange keygen --out FILE
+       {PROG} exchange key --key FILE
+       {PROG} exchange pull --dir DIR --peers FILE [--proxy HOST:PORT] [--max-batches N] [--timeout SECS]
+
+share an index with installs you trust, each known by its public key.
+
+  keygen   write a new secret key to FILE (owner-only) and print its public key;
+           give `serve --exchange-key FILE` the file to publish
+  key      print the public key of a key file
+  pull     fetch new batches from every peer in FILE, one per line:
+             <public key hex> <http://address> [name]
+           check each against the peer's key, and keep them in DIR for
+           `serve --peer-dir DIR`. Peers no longer listed are dropped.
+           --proxy HOST:PORT    a SOCKS5 proxy, e.g. Tor's 127.0.0.1:9050
+           --max-batches N      batches per peer per run (default: 20)
+           --timeout SECS       per request (default: 120)
 "
     )
 }
@@ -1813,5 +2085,91 @@ mod tests {
         };
         assert!(fmt_stats(&s).contains("fetched=5"));
         assert!(fmt_stats(&s).contains("indexed=4"));
+    }
+
+    #[test]
+    fn exchange_commands_parse() {
+        assert_eq!(
+            parse_args(&argv(&["exchange", "keygen", "--out", "k"])),
+            Ok(Command::Exchange(ExchangeArgs::Keygen { out: "k".into() }))
+        );
+        assert_eq!(
+            parse_args(&argv(&[
+                "exchange",
+                "pull",
+                "--dir",
+                "d",
+                "--peers",
+                "p",
+                "--proxy=127.0.0.1:9050"
+            ])),
+            Ok(Command::Exchange(ExchangeArgs::Pull {
+                dir: "d".into(),
+                peers: "p".into(),
+                proxy: Some("127.0.0.1:9050".into()),
+                max_batches: 20,
+                timeout: 120.0,
+            }))
+        );
+        assert!(matches!(
+            parse_args(&argv(&["exchange", "pull", "--dir", "d"])),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            parse_args(&argv(&["exchange"])),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            parse_args(&argv(&["exchange", "nope"])),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            parse_args(&argv(&["exchange", "--help"])),
+            Err(CliError::Help(_))
+        ));
+        match parse_args(&argv(&["serve", "--exchange-key", "k", "--peer-dir", "p"])) {
+            Ok(Command::Serve(a)) => assert_eq!(
+                (a.exchange_key.as_deref(), a.peer_dir.as_deref()),
+                (Some("k"), Some("p"))
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn keygen_writes_a_private_key_once() {
+        let dir = std::env::temp_dir().join(format!("ws-keygen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("key").to_string_lossy().to_string();
+        assert_eq!(
+            run_exchange(&ExchangeArgs::Keygen { out: out.clone() }),
+            ExitCode::from(0)
+        );
+        let seed = crate::exchange::read_key(Path::new(&out)).unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(
+            text.contains(&crawlcore::hash::to_hex(&crawlcore::ed25519::public_key(
+                &seed
+            )))
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(
+            run_exchange(&ExchangeArgs::Keygen { out: out.clone() }),
+            ExitCode::from(1)
+        );
+        assert_eq!(
+            crate::exchange::read_key(Path::new(&out)).unwrap(),
+            seed,
+            "not overwritten"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

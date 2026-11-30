@@ -11,6 +11,23 @@ Part of the [astrx suite](https://github.com/Vxmdzhb/astrx-suite): one of its en
 
 Features: `rand`, `net`. The default build uses the standard library only; `net` (and `rand`) add the suite's two vetted dependencies, tokio and getrandom. CI asserts the default build stays first-party.
 
+## Sharing an index with installs you trust
+
+Installs can share what they crawl, each known by an Ed25519 public key:
+
+```sh
+websearch exchange keygen --out exchange.key        # prints the public key
+websearch serve --exchange-key exchange.key …       # publishes /api/exchange
+websearch exchange pull --dir peers --peers peers.txt --proxy 127.0.0.1:9050
+websearch serve --peer-dir peers …                  # searches peers' pages too
+```
+
+`peers.txt` lists one peer a line: `<public key> <http://address> [name]`. A
+batch whose signature doesn't match the key listed for that peer is refused.
+Each peer's pages are kept apart, so dropping a peer from the list drops them.
+Results from a peer say so (`"peer"` in `/api/search`), the install's own copy
+of an address wins, and an install only ever passes on its own pages.
+
 ## History
 
 This repository was split out of https://github.com/Vxmdzhb/astrx-suite with the full history of its files, each followed back through its renames. The cross-check goldens are explained in [GOLDENS.md](GOLDENS.md).
