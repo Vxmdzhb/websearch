@@ -1,7 +1,7 @@
 //! Index exchange: installs that trust each other share what they crawled.
 //!
 //! An install that **publishes** signs batches of its own documents with its
-//! Ed25519 key and serves them at `GET /api/exchange?since=&limit=` (`serve
+//! Ed25519 key and serves them at `GET /api/exchange?since=&after=&limit=` (`serve
 //! --exchange-key FILE`). An install that **pulls** lists its peers by public
 //! key and address (`exchange pull --peers FILE`), fetches their batches
 //! (through Tor's SOCKS port with `--proxy`), checks each one against the key
@@ -124,10 +124,33 @@ pub fn export(
     skip: &HashSet<String>,
     created: u64,
 ) -> String {
+    export_after(index, seed, since, None, limit, skip, created).unwrap_or_else(String::from)
+}
+
+/// Export after a timestamp and optional URL tie-breaker. The final document
+/// in the signed body supplies both parts of the next cursor.
+///
+/// # Errors
+/// A timestamp-only client cannot continue if a whole timestamp group does
+/// not fit in one batch.
+pub fn export_after(
+    index: &Index,
+    seed: &[u8; 32],
+    since: f64,
+    after: Option<&str>,
+    limit: usize,
+    skip: &HashSet<String>,
+    created: u64,
+) -> Result<String, &'static str> {
     let limit = limit.clamp(1, MAX_BATCH_DOCS);
     let mut docs: Vec<_> = index
         .all_docs()
-        .filter(|d| d.fetched_at > since && !skip.contains(&d.url) && d.http_status < 400)
+        .filter(|d| {
+            (d.fetched_at > since
+                || (d.fetched_at == since && after.is_some_and(|url| d.url.as_str() > url)))
+                && !skip.contains(&d.url)
+                && d.http_status < 400
+        })
         .collect();
     docs.sort_by(|a, b| {
         a.fetched_at
@@ -157,18 +180,13 @@ pub fn export(
         lines.push(line);
     }
     let more = lines.len() < docs.len();
-    if more && !lines.is_empty() {
-        // The next batch starts after `until`, so a timestamp must not be
-        // split between two batches: leave the documents that share the next
-        // one's time for the next batch, unless they are all there is.
+    if after.is_none() && more && !lines.is_empty() {
         let next = docs[lines.len()].fetched_at;
-        let mut k = lines.len();
-        while k > 1 && docs[k - 1].fetched_at == next {
-            k -= 1;
+        let keep = docs[..lines.len()].partition_point(|d| d.fetched_at < next);
+        if keep == 0 {
+            return Err("this timestamp needs a URL cursor; update the pulling peer to use after=");
         }
-        if docs[k - 1].fetched_at != next {
-            lines.truncate(k);
-        }
+        lines.truncate(keep);
     }
     let until = lines
         .len()
@@ -179,7 +197,7 @@ pub fn export(
     let public = ed25519::public_key(seed);
     let head = header_lines(&public, created, since, until, count, more, &body);
     let sig = ed25519::sign(seed, head.as_bytes());
-    format!("{head}signature {}\n\n{body}", to_hex(&sig))
+    Ok(format!("{head}signature {}\n\n{body}", to_hex(&sig)))
 }
 
 /// One document taken from a peer.
@@ -254,7 +272,11 @@ pub fn verify(text: &str, key: &[u8; 32]) -> Result<Batch, String> {
         let s = |k: &str, max: usize| {
             cut(v.get(k).and_then(|x| x.as_str()).unwrap_or(""), max).to_string()
         };
-        let url = s("url", 2048);
+        let url = v
+            .get("url")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             continue;
         }
@@ -384,6 +406,7 @@ pub struct PeerState {
     pub name: String,
     pub url: String,
     pub since: f64,
+    pub after: String,
     pub docs: usize,
     pub last_try: u64,
     pub last_ok: u64,
@@ -402,12 +425,17 @@ impl PeerState {
                 "name" => s.name = v.to_string(),
                 "url" => s.url = v.to_string(),
                 "since" => s.since = v.parse().unwrap_or(0.0),
+                "after" => s.after = v.to_string(),
                 "docs" => s.docs = v.parse().unwrap_or(0),
                 "last_try" => s.last_try = v.parse().unwrap_or(0),
                 "last_ok" => s.last_ok = v.parse().unwrap_or(0),
                 "last_error" => s.last_error = v.to_string(),
                 _ => {}
             }
+        }
+        // Older checkpoints used only a timestamp and may have missed ties.
+        if !text.lines().any(|line| line.starts_with("after=")) {
+            s.since = 0.0;
         }
         s
     }
@@ -416,10 +444,11 @@ impl PeerState {
     pub fn render(&self) -> String {
         let clean = |s: &str| s.replace(['\n', '\r'], " ");
         format!(
-            "name={}\nurl={}\nsince={}\ndocs={}\nlast_try={}\nlast_ok={}\nlast_error={}\n",
+            "name={}\nurl={}\nsince={}\nafter={}\ndocs={}\nlast_try={}\nlast_ok={}\nlast_error={}\n",
             clean(&self.name),
             clean(&self.url),
             self.since,
+            clean(&self.after),
             self.docs,
             self.last_try,
             self.last_ok,
@@ -478,7 +507,19 @@ pub fn pull(
     now: u64,
     fetch: &dyn Fn(&str) -> Result<String, String>,
 ) -> Vec<PullReport> {
-    let _ = std::fs::create_dir_all(dir);
+    let lock = std::fs::create_dir_all(dir)
+        .and_then(|()| crawlcore::storefile::WriterLease::acquire(dir.join("exchange")));
+    let _lease = match lock {
+        Ok(lease) => lease,
+        Err(e) => {
+            return vec![PullReport {
+                name: "exchange".into(),
+                batches: 0,
+                docs: 0,
+                error: format!("cannot lock peer stores: {e}"),
+            }]
+        }
+    };
     let listed: HashSet<String> = peers.iter().map(Peer::key_hex).collect();
     for (key, _, idx) in stored_peers(dir) {
         if !listed.contains(&key) {
@@ -491,18 +532,21 @@ pub fn pull(
         let key = peer.key_hex();
         let (idx_path, state_path) = peer_paths(dir, &key);
         let mut state = PeerState::parse(&std::fs::read_to_string(&state_path).unwrap_or_default());
-        if state.url != peer.url {
-            // a new address may be another install: start over
+        let saved = state.clone();
+        let restored = (state.url == peer.url)
+            .then(|| {
+                std::fs::read(&idx_path)
+                    .ok()
+                    .and_then(|b| Index::restore(&b))
+            })
+            .flatten();
+        if restored.is_none() {
             state = PeerState::default();
-            let _ = std::fs::remove_file(&idx_path);
         }
+        let mut index = restored.unwrap_or_default();
         state.name = peer.name.clone();
         state.url = peer.url.clone();
         state.last_try = now;
-        let mut index = std::fs::read(&idx_path)
-            .ok()
-            .and_then(|b| Index::restore(&b))
-            .unwrap_or_default();
         let mut report = PullReport {
             name: peer.name.clone(),
             batches: 0,
@@ -511,16 +555,20 @@ pub fn pull(
         };
         for _ in 0..max_batches.max(1) {
             let url = format!(
-                "{}/api/exchange?since={}&limit={}",
-                peer.url, state.since, MAX_BATCH_DOCS
+                "{}/api/exchange?since={}&limit={}&{}",
+                peer.url,
+                state.since,
+                MAX_BATCH_DOCS,
+                crawlcore::urlparse::urlencode(&[("after".to_string(), state.after.clone())])
             );
             let batch = fetch(&url).and_then(|text| verify(&text, &peer.key));
             match batch {
                 Ok(b) => {
                     report.batches += 1;
                     report.docs += absorb(&mut index, &b);
-                    if b.until > state.since {
+                    if let Some(last) = b.docs.last() {
                         state.since = b.until;
+                        state.after.clone_from(&last.url);
                     }
                     if !b.more || b.docs.is_empty() || index.all_docs().count() >= MAX_PEER_DOCS {
                         break;
@@ -532,16 +580,23 @@ pub fn pull(
                 }
             }
         }
-        if report.batches > 0 {
-            if crawlcore::atomicfile::write_atomic(&idx_path, &index.snapshot()).is_err() {
+        if report.batches > 0
+            && crawlcore::atomicfile::write_atomic(&idx_path, &index.snapshot()).is_ok()
+        {
+            state.last_ok = now;
+            state.docs = index.all_docs().count();
+        } else {
+            if report.batches > 0 {
                 report.error = "cannot write the peer's store".into();
-            } else {
-                state.last_ok = now;
+                report.docs = 0;
             }
+            state = saved;
+            state.last_try = now;
         }
-        state.docs = index.all_docs().count();
         state.last_error.clone_from(&report.error);
-        let _ = crawlcore::atomicfile::write_atomic(&state_path, state.render().as_bytes());
+        if crawlcore::atomicfile::write_atomic(&state_path, state.render().as_bytes()).is_err() {
+            report.error = "cannot write the peer's checkpoint".into();
+        }
         reports.push(report);
     }
     reports

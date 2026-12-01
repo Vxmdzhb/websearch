@@ -716,6 +716,9 @@ fn run_exchange(a: &ExchangeArgs) -> ExitCode {
             for e in &errors {
                 eprintln!("warning: {peers}: {e}");
             }
+            if !errors.is_empty() {
+                return ExitCode::from(1);
+            }
             let timeout = std::time::Duration::from_secs_f64(*timeout);
             let fetch = |url: &str| exchange::http_get(url, proxy.as_deref(), timeout);
             let now = std::time::SystemTime::now()

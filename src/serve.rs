@@ -1237,10 +1237,18 @@ impl SearchServer {
             .collect();
         let ix = self.index.lock().expect("index mutex");
         let created = now_secs() as u64;
-        Resp::text(
-            200,
-            &crate::exchange::export(&ix, seed, since, limit, &skip, created),
-        )
+        match crate::exchange::export_after(
+            &ix,
+            seed,
+            since,
+            param(params, "after"),
+            limit,
+            &skip,
+            created,
+        ) {
+            Ok(body) => Resp::text(200, &body),
+            Err(message) => Resp::text(409, message),
+        }
     }
 
     /// `GET /api/exchange/status` — this install's public key (when it
