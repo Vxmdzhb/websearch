@@ -144,6 +144,9 @@ struct CrawlArgs {
     no_robots: bool,
     allow_host: Vec<String>,
     allow_internal_ips: bool,
+    /// The curl HTTPS pages are fetched through (`--curl PATH`); without one
+    /// (and no `WEBSEARCH_CURL`), HTTPS is refused.
+    curl: Option<String>,
     workers: usize,
     keep_alive: bool,
     index_pdf: bool,
@@ -390,6 +393,7 @@ fn parse_crawl(toks: &[String]) -> Result<CrawlArgs, CliError> {
         no_robots: false,
         allow_host: Vec::new(),
         allow_internal_ips: false,
+        curl: None,
         workers: 1,
         keep_alive: false,
         index_pdf: false,
@@ -459,6 +463,10 @@ fn parse_crawl(toks: &[String]) -> Result<CrawlArgs, CliError> {
                     .push(need(toks, i, "--allow-host")?.to_string());
             }
             "--allow-internal-ips" => a.allow_internal_ips = true,
+            "--curl" => {
+                i += 1;
+                a.curl = Some(need(toks, i, "--curl")?.to_string());
+            }
             "--workers" => {
                 i += 1;
                 a.workers = parse_usize(need(toks, i, "--workers")?, "--workers")?;
@@ -1054,14 +1062,21 @@ async fn run_crawl(a: CrawlArgs) -> ExitCode {
     let _writer = match crawlcore::storefile::WriterLease::acquire(&a.db) {
         Ok(lease) => lease,
         Err(e) => {
+            // Another run holds the store: its status file is its own, so
+            // this one leaves it alone.
             eprintln!("error: cannot acquire store writer lease: {e}");
             return ExitCode::from(1);
         }
     };
+    let mut status = RunStatus::new(&a.db);
+    if a.curl.is_some() {
+        crate::fetcher::set_https_helper(a.curl.clone());
+    }
     let seeds = match read_seeds(a.seeds_file.as_deref(), &a.seeds) {
         Ok(s) => s,
         Err(msg) => {
             eprintln!("{msg}");
+            status.fail(&msg);
             return ExitCode::from(1);
         }
     };
@@ -1103,6 +1118,7 @@ async fn run_crawl(a: CrawlArgs) -> ExitCode {
             }
             Err(e) => {
                 eprintln!("{}", segindex::describe(&e));
+                status.fail(&segindex::describe(&e));
                 return ExitCode::from(1);
             }
         },
@@ -1121,6 +1137,7 @@ async fn run_crawl(a: CrawlArgs) -> ExitCode {
             Ok(ix) => *crawler.index_mut() = ix,
             Err(msg) => {
                 eprintln!("{msg}");
+                status.fail(&msg);
                 return ExitCode::from(1);
             }
         }
@@ -1163,6 +1180,9 @@ async fn run_crawl(a: CrawlArgs) -> ExitCode {
     } else {
         println!("seeded {added} URL(s); recrawl-queued {requeued}; scope={label}");
     }
+    status.seeded = added as u64;
+    status.requeued = requeued as u64;
+    status.write();
 
     let t0 = Instant::now();
     let stats = match segmented.as_mut() {
@@ -1179,6 +1199,8 @@ async fn run_crawl(a: CrawlArgs) -> ExitCode {
                 Ok(st) => st,
                 Err(e) => {
                     eprintln!("{}", segindex::describe(&e));
+                    status.stats = crawler.stats().clone();
+                    status.fail(&segindex::describe(&e));
                     return ExitCode::from(1);
                 }
             }
@@ -1195,6 +1217,8 @@ async fn run_crawl(a: CrawlArgs) -> ExitCode {
             // correctly refused it, and the previous good index was already gone.
             if let Err(e) = crawlcore::atomicfile::write_atomic(&a.db, &blob) {
                 eprintln!("error: cannot write index to {}: {e}", a.db);
+                status.stats = stats.clone();
+                status.fail(&format!("cannot write the index: {e}"));
                 return ExitCode::from(1);
             }
         }
@@ -1210,6 +1234,8 @@ async fn run_crawl(a: CrawlArgs) -> ExitCode {
                 .and_then(|_| seg.sweep())
             {
                 eprintln!("{}", segindex::describe(&e));
+                status.stats = stats.clone();
+                status.fail(&segindex::describe(&e));
                 return ExitCode::from(1);
             }
             println!(
@@ -1226,7 +1252,110 @@ async fn run_crawl(a: CrawlArgs) -> ExitCode {
         "indexed {} docs across {} host(s) -> {}",
         st.docs, st.hosts, a.db
     );
+    status.stats = stats;
+    status.docs = st.docs as u64;
+    status.hosts = st.hosts as u64;
+    status.problems = crawler
+        .frontier()
+        .failures_by_host(RunStatus::MAX_PROBLEM_HOSTS);
+    status.finish();
     ExitCode::from(0)
+}
+
+/// What the last crawl did, kept beside the index as `<db>.crawl.json` for
+/// `serve` to show (`/api/crawl`), so an admin can see whether the crawler
+/// runs and why a site never shows up without reading the journal. Written
+/// when a run starts (no `finished`), when it ends, and when it fails (`error`).
+struct RunStatus {
+    path: String,
+    started: f64,
+    finished: Option<f64>,
+    error: String,
+    seeded: u64,
+    requeued: u64,
+    stats: CrawlStats,
+    docs: u64,
+    hosts: u64,
+    problems: Vec<crate::HostFailures>,
+}
+
+impl RunStatus {
+    /// Hosts listed with their failures, most failures first.
+    const MAX_PROBLEM_HOSTS: usize = 20;
+
+    fn new(db: &str) -> Self {
+        RunStatus {
+            path: format!("{db}.crawl.json"),
+            started: epoch_secs(),
+            finished: None,
+            error: String::new(),
+            seeded: 0,
+            requeued: 0,
+            stats: CrawlStats::default(),
+            docs: 0,
+            hosts: 0,
+            problems: Vec::new(),
+        }
+    }
+
+    fn fail(&mut self, msg: &str) {
+        self.error = msg.trim_start_matches("error: ").to_string();
+        self.finish();
+    }
+
+    fn finish(&mut self) {
+        self.finished = Some(epoch_secs());
+        self.write();
+    }
+
+    fn json(&self) -> String {
+        // `json_str` escapes; the quotes are ours.
+        let jq = |v: &str| format!("\"{}\"", crate::serve::json_str(v));
+        let s = &self.stats;
+        let problems: Vec<String> = self
+            .problems
+            .iter()
+            .map(|p| {
+                format!(
+                    "{{\"host\":{},\"errors\":{},\"robots\":{},\"example_url\":{},\"example\":{}}}",
+                    jq(&p.host),
+                    p.errors,
+                    p.robots,
+                    jq(&p.example_url),
+                    jq(&p.example)
+                )
+            })
+            .collect();
+        format!(
+            "{{\"started\":{},\"finished\":{},\"error\":{},\"seeded\":{},\"requeued\":{},\
+\"fetched\":{},\"indexed\":{},\"skipped\":{},\"errors\":{},\"robots_blocked\":{},\
+\"unchanged\":{},\"dups\":{},\"docs\":{},\"hosts\":{},\"problems\":[{}]}}",
+            self.started.floor(),
+            self.finished
+                .map_or("null".to_string(), |f| f.floor().to_string()),
+            jq(&self.error),
+            self.seeded,
+            self.requeued,
+            s.fetched,
+            s.indexed,
+            s.skipped,
+            s.errors,
+            s.robots_blocked,
+            s.unchanged,
+            s.dups,
+            self.docs,
+            self.hosts,
+            problems.join(",")
+        )
+    }
+
+    /// Best effort: a status that can't be written costs the admin page its
+    /// report, never the crawl.
+    fn write(&self) {
+        if let Err(e) = crawlcore::atomicfile::write_atomic(&self.path, self.json().as_bytes()) {
+            eprintln!("note: cannot write {}: {e}", self.path);
+        }
+    }
 }
 
 async fn run_serve(a: ServeArgs) -> ExitCode {
@@ -1426,6 +1555,9 @@ options:
   --no-robots             do not fetch/honour robots.txt (impolite)
   --allow-host HOST       exempt host[:port] from the internal-IP SSRF denylist (repeatable)
   --allow-internal-ips    disable the internal-IP crawl denylist entirely (DANGEROUS)
+  --curl PATH             fetch HTTPS pages through this curl, pinned to the vetted
+                          addresses (default: $WEBSEARCH_CURL; without either,
+                          HTTPS pages fail)
   --workers N             parallel crawl workers (default: 1)
   --keep-alive            reuse HTTP connections (still SSRF-checked per hop)
   --index-pdf             index application/pdf via best-effort text extraction
@@ -1995,6 +2127,19 @@ mod tests {
     }
 
     #[test]
+    fn crawl_takes_a_curl() {
+        assert_eq!(crawl_of(&["crawl", "http://x/"]).curl, None);
+        let a = crawl_of(&[
+            "crawl",
+            "--curl",
+            "/run/current-system/sw/bin/curl",
+            "http://x/",
+        ]);
+        assert_eq!(a.curl.as_deref(), Some("/run/current-system/sw/bin/curl"));
+        assert_eq!(a.seeds, vec!["http://x/".to_string()]);
+    }
+
+    #[test]
     fn build_config_maps_flags() {
         let a = crawl_of(&[
             "crawl",
@@ -2088,6 +2233,50 @@ mod tests {
         };
         assert!(fmt_stats(&s).contains("fetched=5"));
         assert!(fmt_stats(&s).contains("indexed=4"));
+    }
+
+    #[test]
+    fn run_status_reports_a_run_and_a_failure() {
+        let dir = std::env::temp_dir().join(format!("ws-run-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("index").to_string_lossy().to_string();
+        let mut st = RunStatus::new(&db);
+        st.seeded = 2;
+        st.write();
+        let running = std::fs::read_to_string(format!("{db}.crawl.json")).unwrap();
+        assert!(running.contains("\"finished\":null"), "{running}");
+        assert!(running.contains("\"seeded\":2"));
+        st.stats = CrawlStats {
+            fetched: 7,
+            errors: 1,
+            ..CrawlStats::default()
+        };
+        st.docs = 5;
+        st.problems = vec![crate::HostFailures {
+            host: "x.example".into(),
+            errors: 1,
+            robots: 0,
+            example_url: "https://x.example/".into(),
+            example: "HTTP 403 \"Forbidden\"".into(),
+        }];
+        st.finish();
+        let done = std::fs::read_to_string(format!("{db}.crawl.json")).unwrap();
+        assert!(!done.contains("\"finished\":null"));
+        assert!(done.contains("\"fetched\":7,") && done.contains("\"docs\":5,"));
+        assert!(
+            done.contains("\"problems\":[{\"host\":\"x.example\",\"errors\":1,\"robots\":0,"),
+            "{done}"
+        );
+        assert!(done.contains("HTTP 403 \\\"Forbidden\\\""), "{done}");
+        assert!(done.starts_with('{') && done.ends_with('}'));
+        st.fail("error: index store: disk full");
+        let failed = std::fs::read_to_string(format!("{db}.crawl.json")).unwrap();
+        assert!(
+            failed.contains("\"error\":\"index store: disk full\""),
+            "{failed}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

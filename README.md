@@ -11,6 +11,25 @@ Part of the [astrx suite](https://github.com/Vxmdzhb/astrx-suite): one of its en
 
 Features: `rand`, `net`. The default build uses the standard library only; `net` (and `rand`) add the suite's two vetted dependencies, tokio and getrandom. CI asserts the default build stays first-party.
 
+## HTTPS
+
+The standard library has no TLS, and a TLS crate would end the zero-dependency
+build, so the crawler fetches HTTPS pages through the system's curl:
+
+    websearch crawl --curl /usr/bin/curl …      # or WEBSEARCH_CURL=/usr/bin/curl
+
+Without one, HTTPS pages fail ("HTTPS needs curl"), which is most of the web.
+The SSRF guard still decides: the crawler resolves and vets the host itself and
+pins curl to those addresses (`--resolve`); curl follows no redirect (each hop
+comes back to be vetted), reads no `.curlrc` and uses no proxy.
+
+## What the crawler did
+
+Each `crawl` run leaves a report beside the index, `<db>.crawl.json`: when it
+ran, what it fetched, indexed and failed, and the sites whose pages failed, with
+an example and why. `serve` shows it at `/api/crawl`, with the number of seeds
+waiting in `--seed-inbox`.
+
 ## Sharing an index with installs you trust
 
 Installs can share what they crawl, each known by an Ed25519 public key:

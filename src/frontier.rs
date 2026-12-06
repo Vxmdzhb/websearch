@@ -64,6 +64,21 @@ pub struct HostRow {
     pub fetched: u64,
 }
 
+/// One host's failures in a crawl (see [`Frontier::failures_by_host`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostFailures {
+    /// The host.
+    pub host: String,
+    /// URLs whose fetch failed.
+    pub errors: u64,
+    /// URLs robots.txt forbids.
+    pub robots: u64,
+    /// One of those URLs…
+    pub example_url: String,
+    /// …and why.
+    pub example: String,
+}
+
 /// A resumable, leased crawl frontier with per-host politeness.
 #[derive(Default)]
 pub struct Frontier {
@@ -314,6 +329,49 @@ impl Frontier {
         m
     }
 
+    /// The hosts whose URLs failed: fetch errors and pages robots.txt
+    /// forbids, per host, most failures first (then by host), at most `limit`
+    /// hosts. Each carries one reason as an example. What an operator needs to
+    /// see why a site they asked for never shows up.
+    #[must_use]
+    pub fn failures_by_host(&self, limit: usize) -> Vec<HostFailures> {
+        let mut by: BTreeMap<&str, HostFailures> = BTreeMap::new();
+        for (url, e) in &self.entries {
+            let robots = e.status == "skipped" && e.reason.as_deref() == Some("robots");
+            if e.status != "error" && !robots {
+                continue;
+            }
+            let row = by.entry(e.host.as_str()).or_insert_with(|| HostFailures {
+                host: e.host.clone(),
+                ..HostFailures::default()
+            });
+            if robots {
+                row.robots += 1;
+            } else {
+                row.errors += 1;
+            }
+            // The smallest URL as the example, so the answer is the same on
+            // every run over the same frontier (HashMap order is not).
+            let reason = if robots {
+                "robots.txt forbids it".to_string()
+            } else {
+                e.reason.clone().unwrap_or_default()
+            };
+            if row.example_url.is_empty() || url.as_str() < row.example_url.as_str() {
+                row.example_url = url.clone();
+                row.example = reason;
+            }
+        }
+        let mut v: Vec<HostFailures> = by.into_values().collect();
+        v.sort_by(|a, b| {
+            (b.errors + b.robots)
+                .cmp(&(a.errors + a.robots))
+                .then_with(|| a.host.cmp(&b.host))
+        });
+        v.truncate(limit);
+        v
+    }
+
     /// True if any URL is still queued.
     #[must_use]
     pub fn has_queued(&self) -> bool {
@@ -365,6 +423,46 @@ fn consider(best: &mut Option<(String, i64, f64)>, url: &str, depth: i64, added_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failures_by_host_counts_errors_and_robots() {
+        let mut f = Frontier::new();
+        for (u, h) in [
+            ("https://a.example/1", "a.example"),
+            ("https://a.example/2", "a.example"),
+            ("https://b.example/x", "b.example"),
+            ("https://b.example/y", "b.example"),
+            ("https://b.example/z", "b.example"),
+            ("https://c.example/", "c.example"),
+            ("https://d.example/", "d.example"),
+        ] {
+            f.add(u, h, 0);
+        }
+        f.complete("https://a.example/2", "error", Some("timed out"));
+        f.complete("https://a.example/1", "error", Some("connection refused"));
+        f.complete("https://b.example/x", "skipped", Some("robots"));
+        f.complete("https://b.example/y", "skipped", Some("robots"));
+        f.complete("https://b.example/z", "error", Some("HTTP 403"));
+        f.complete("https://c.example/", "done", None);
+        f.complete("https://d.example/", "skipped", Some("host-budget"));
+        let v = f.failures_by_host(10);
+        assert_eq!(v.len(), 2, "done and budget skips are not failures: {v:?}");
+        assert_eq!(
+            (v[0].host.as_str(), v[0].errors, v[0].robots),
+            ("b.example", 1, 2)
+        );
+        assert_eq!(v[0].example_url, "https://b.example/x");
+        assert_eq!(v[0].example, "robots.txt forbids it");
+        assert_eq!(
+            (v[1].host.as_str(), v[1].errors, v[1].robots),
+            ("a.example", 2, 0)
+        );
+        assert_eq!(
+            (v[1].example_url.as_str(), v[1].example.as_str()),
+            ("https://a.example/1", "connection refused")
+        );
+        assert_eq!(f.failures_by_host(1).len(), 1);
+    }
 
     #[test]
     fn lease_order_depth_then_insertion() {

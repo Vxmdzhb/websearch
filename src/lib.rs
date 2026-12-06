@@ -66,7 +66,7 @@ pub use canonical::{canonicalize, host_of, in_scope, is_http_url};
 pub use crawler::{public_resolved, trap_ok, CrawlConfig, CrawlStats};
 pub use dedup::simhash;
 pub use federation::{norm_host, owns, shard_for};
-pub use frontier::{Frontier, HostRow, Lease};
+pub use frontier::{Frontier, HostFailures, HostRow, Lease};
 pub use htmlparse::{extract as extract_html, guess_lang, Extracted, Image};
 pub use httpclient::{
     authority_exempt, decode_body, decompress, parse_content_type, vet_addrs, FetchResult,

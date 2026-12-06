@@ -8,9 +8,14 @@
 //! check and the connect. The SSRF re-check runs on the initial request **and
 //! every redirect hop**.
 //!
-//! This is the async analogue of the Python `httpclient.fetch`. HTTPS is refused
-//! (stdlib has no TLS; a TLS crate would break the zero-dep-by-default invariant
-//! — a future opt-in `tls` feature), matching the other engines.
+//! This is the async analogue of the Python `httpclient.fetch`. The standard
+//! library has no TLS, and a TLS crate would break the zero-dependency
+//! invariant, so HTTPS goes through the system's `curl` when one is named
+//! ([`set_https_helper`], the crawl's `--curl PATH`, or `WEBSEARCH_CURL`); without
+//! one HTTPS is refused. The SSRF gate holds there too: this side resolves and
+//! vets the host exactly as for HTTP, and curl is pinned to those addresses
+//! (`--resolve`), follows no redirect itself (every hop comes back here to be
+//! vetted), reads no config file and uses no proxy.
 
 use crate::canonical::canonicalize;
 use crate::httpclient::{
@@ -24,6 +29,212 @@ use std::net::IpAddr;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
+
+/// The error a page over HTTPS gets when no curl was named.
+pub const NO_HTTPS: &str =
+    "HTTPS needs curl: start the crawl with --curl PATH (or set WEBSEARCH_CURL)";
+
+static HTTPS_HELPER: OnceLock<Option<String>> = OnceLock::new();
+
+/// Name the curl that fetches HTTPS pages (`None`: refuse HTTPS). Takes
+/// effect only before the first fetch asks; later calls are ignored.
+pub fn set_https_helper(path: Option<String>) {
+    let _ = HTTPS_HELPER.set(path.filter(|p| !p.trim().is_empty()));
+}
+
+/// The curl HTTPS goes through: the one [`set_https_helper`] named, else
+/// `WEBSEARCH_CURL`, else none.
+fn https_helper() -> Option<&'static str> {
+    HTTPS_HELPER
+        .get_or_init(|| {
+            std::env::var("WEBSEARCH_CURL")
+                .ok()
+                .filter(|p| !p.trim().is_empty())
+        })
+        .as_deref()
+}
+
+/// The arguments for one HTTPS GET through curl, pinned to `pins` (vetted
+/// addresses). Pure, so the hardening is testable: `-q` first (no curlrc),
+/// no proxy, no globbing, https only, no redirects followed, the response
+/// head on stdout before the body, and every header value stripped of the
+/// bytes that would end it early.
+fn curl_args(
+    url: &str,
+    host: &str,
+    port: u16,
+    pins: &[IpAddr],
+    opts: &FetchOpts,
+    send_extra: bool,
+) -> Vec<String> {
+    let secs = opts.timeout.as_secs().max(1);
+    let clean = |v: &str| -> String {
+        v.chars()
+            .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+            .collect()
+    };
+    let mut a: Vec<String> = [
+        "-q",
+        "--silent",
+        "--show-error",
+        "--globoff",
+        "--noproxy",
+        "*",
+        "--proto",
+        "=https",
+        "--max-redirs",
+        "0",
+        "--compressed",
+        "--dump-header",
+        "-",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+    a.extend([
+        "--connect-timeout".to_string(),
+        secs.to_string(),
+        "--max-time".to_string(),
+        (secs * 3).to_string(),
+        "--user-agent".to_string(),
+        clean(&opts.user_agent),
+        "--header".to_string(),
+        "Accept: text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1".to_string(),
+    ]);
+    if send_extra {
+        for (k, v) in &opts.extra_headers {
+            let (k, v) = (clean(k), clean(v));
+            if !v.is_empty() && !k.is_empty() && !k.contains(':') {
+                a.push("--header".to_string());
+                a.push(format!("{k}: {v}"));
+            }
+        }
+    }
+    if host.parse::<IpAddr>().is_err() && !pins.is_empty() {
+        let list: Vec<String> = pins
+            .iter()
+            .map(|ip| match ip {
+                IpAddr::V4(v) => v.to_string(),
+                IpAddr::V6(v) => format!("[{v}]"),
+            })
+            .collect();
+        a.push("--resolve".to_string());
+        a.push(format!("{host}:{port}:{}", list.join(",")));
+    }
+    a.push("--url".to_string());
+    a.push(url.to_string());
+    a
+}
+
+/// Split curl's stdout (the response head, then the body) into a response.
+/// curl has already undone the content and transfer encodings, so those
+/// headers, and the length they describe, are dropped. The body is cut at
+/// `max_bytes`.
+fn parse_curl_output(out: &[u8], max_bytes: usize, cut: bool) -> Result<HttpResponse, String> {
+    let (head, body) = match out.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(i) => (&out[..i], &out[i + 4..]),
+        None => match out.windows(2).position(|w| w == b"\n\n") {
+            Some(i) => (&out[..i], &out[i + 2..]),
+            None => return Err("tls: no response head".to_string()),
+        },
+    };
+    let text: String = head.iter().map(|&b| b as char).collect();
+    let mut lines = text.split('\n');
+    let status_line = lines.next().unwrap_or("").trim();
+    let mut parts = status_line.split_whitespace();
+    let proto = parts.next().unwrap_or("");
+    let status = parts
+        .next()
+        .and_then(|c| c.parse::<u16>().ok())
+        .filter(|_| proto.starts_with("HTTP/"))
+        .ok_or_else(|| format!("tls: bad status line {status_line:?}"))?;
+    let reason = parts.collect::<Vec<_>>().join(" ");
+    let kept: Vec<&str> = lines
+        .filter(|l| {
+            let name = l
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            !matches!(
+                name.as_str(),
+                "content-encoding" | "transfer-encoding" | "content-length"
+            )
+        })
+        .collect();
+    let headers = crawlcore::http::parse_headers(kept.join("\n").as_bytes());
+    let truncated = cut || body.len() > max_bytes;
+    Ok(HttpResponse {
+        status,
+        reason,
+        headers,
+        body: body[..body.len().min(max_bytes)].to_vec(),
+        truncated,
+        reusable: false,
+    })
+}
+
+/// One HTTPS GET through curl: the host resolved and vetted here (the SSRF
+/// gate), curl pinned to the vetted addresses. One hop; the caller follows
+/// redirects.
+async fn https_get(
+    url: &str,
+    host: &str,
+    port: u16,
+    opts: &FetchOpts,
+    send_extra: bool,
+) -> Result<HttpResponse, String> {
+    let Some(curl) = https_helper() else {
+        return Err(NO_HTTPS.to_string());
+    };
+    let addrs = resolve_checked(host, port, opts.block_internal, &opts.allow_hosts)
+        .await
+        .map_err(|e| e.to_string())?;
+    let pins: Vec<IpAddr> = addrs.iter().map(SafeIp::addr).collect();
+    let args = curl_args(url, host, port, &pins, opts, send_extra);
+    let max_bytes = opts.max_bytes;
+    let curl = curl.to_string();
+    tokio::task::spawn_blocking(move || run_curl(&curl, &args, max_bytes))
+        .await
+        .map_err(|e| format!("tls: {e}"))?
+}
+
+fn run_curl(curl: &str, args: &[String], max_bytes: usize) -> Result<HttpResponse, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(curl)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("tls: cannot run {curl}: {e}"))?;
+    // The head, then at most one byte past the cap (to know it was cut).
+    let limit = max_bytes.saturating_add(64 * 1024);
+    let mut out = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        let _ = stdout.take(limit as u64 + 1).read_to_end(&mut out);
+    }
+    let cut = out.len() > limit;
+    if cut {
+        let _ = child.kill();
+    }
+    let mut err = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.by_ref().take(4096).read_to_string(&mut err);
+    }
+    let status = child.wait().map_err(|e| format!("tls: {e}"))?;
+    if !cut && !status.success() {
+        let msg = err.trim().trim_start_matches("curl: ").to_string();
+        return Err(if msg.is_empty() {
+            format!("tls: curl exited with {status}")
+        } else {
+            format!("tls: {msg}")
+        });
+    }
+    parse_curl_output(&out, max_bytes, cut)
+}
 
 /// How long a resolved address set is cached.
 const DNS_TTL: Duration = Duration::from_secs(300);
@@ -200,7 +411,8 @@ fn result_from(url: &str, current: &str, resp: HttpResponse, redirects: u32) -> 
 /// target; a target that fails stops the chain with a `blocked` result. The SSRF
 /// gate (resolve → [`vet_addrs`] → pinned connect) runs on the initial request
 /// **and every hop**, so a redirect to an internal address is refused just like
-/// the initial URL. HTTPS is refused without the `tls` feature.
+/// the initial URL. HTTPS goes through curl ([`set_https_helper`]), refused
+/// when none was named.
 pub async fn fetch(
     url: &str,
     opts: &FetchOpts,
@@ -222,14 +434,6 @@ pub async fn fetch(
         if scheme != "http" && scheme != "https" {
             return FetchResult::failed(url, &current, "unsupported-scheme".to_string(), redirects);
         }
-        if scheme == "https" {
-            return FetchResult::failed(
-                url,
-                &current,
-                "HTTPS is not supported by this HTTP-only fetcher".to_string(),
-                redirects,
-            );
-        }
         let (host, port_str) = host_port(&s.netloc);
         if host.is_empty() {
             return FetchResult::failed(url, &current, "no-host".to_string(), redirects);
@@ -243,6 +447,29 @@ pub async fn fetch(
             },
             None => default_port(&scheme),
         };
+
+        if scheme == "https" {
+            // Through curl, pinned to the addresses vetted in `https_get`.
+            let resp = match https_get(&current, &host, port, opts, redirects == 0).await {
+                Ok(r) => r,
+                Err(e) => return FetchResult::failed(url, &current, e, redirects),
+            };
+            if REDIRECT_CODES.contains(&resp.status) && redirects < opts.max_redirects {
+                let target = resp
+                    .header("location")
+                    .and_then(|loc| canonicalize(loc, Some(&current)));
+                match target {
+                    Some(t) if !seen.contains(&t) => {
+                        seen.insert(t.clone());
+                        current = t;
+                        redirects += 1;
+                        continue;
+                    }
+                    _ => return result_from(url, &current, resp, redirects),
+                }
+            }
+            return result_from(url, &current, resp, redirects);
+        }
 
         // The SSRF gate — every hop resolves, vets, and pins afresh.
         let addrs = match resolve_checked(&host, port, opts.block_internal, &opts.allow_hosts).await
@@ -335,7 +562,7 @@ pub async fn fetch(
 /// internal-IP check under the *current* policy.
 ///
 /// Not shared across tasks — give each crawl worker its own `Fetcher` (mirrors the
-/// Python `httpclient.Fetcher`). HTTPS is refused (no stdlib TLS), like [`fetch`].
+/// Python `httpclient.Fetcher`). HTTPS goes through curl, unpooled, like [`fetch`].
 pub struct Fetcher {
     keep_alive: bool,
     pool: ConnPool<TcpStream>,
@@ -543,7 +770,16 @@ impl Fetcher {
             return Err("unsupported-scheme".to_string());
         }
         if scheme == "https" {
-            return Err("HTTPS is not supported by this HTTP-only fetcher".to_string());
+            // Through curl: no pooled socket, the same vetting (see `https_get`).
+            let (host, port_str) = host_port(&s.netloc);
+            if host.is_empty() {
+                return Err("no-host".to_string());
+            }
+            let port = match port_str {
+                Some(p) => p.parse::<u16>().map_err(|_| "bad-port".to_string())?,
+                None => default_port(&scheme),
+            };
+            return https_get(current, &host, port, opts, send_extra).await;
         }
         let (host, port_str) = host_port(&s.netloc);
         if host.is_empty() {
@@ -768,5 +1004,124 @@ mod audit_regression {
         assert!(pool
             .take(&key(2), t0 + Duration::from_millis(500))
             .is_none());
+    }
+}
+
+#[cfg(test)]
+mod curl_tests {
+    use super::{curl_args, parse_curl_output, FetchOpts};
+    use std::net::IpAddr;
+
+    #[test]
+    fn curl_is_pinned_hardened_and_gets_no_stray_header_lines() {
+        let opts = FetchOpts {
+            extra_headers: vec![
+                ("If-None-Match".into(), "\"abc\"\r\nX-Evil: 1".into()),
+                ("If-Modified-Since".into(), String::new()),
+            ],
+            ..FetchOpts::default()
+        };
+        let pins: Vec<IpAddr> = vec![
+            "93.184.215.14".parse().unwrap(),
+            "2606:2800:21f:cb07::1".parse().unwrap(),
+        ];
+        let a = curl_args(
+            "https://example.com/a?b=[1]",
+            "example.com",
+            443,
+            &pins,
+            &opts,
+            true,
+        );
+        assert_eq!(a[0], "-q", "curlrc must not be read: -q has to come first");
+        let joined = a.join(" ");
+        for must in [
+            "--noproxy *",
+            "--proto =https",
+            "--globoff",
+            "--max-redirs 0",
+            "--dump-header -",
+            "--compressed",
+        ] {
+            assert!(joined.contains(must), "missing {must}: {joined}");
+        }
+        assert!(
+            !a.iter().any(|x| x == "-L" || x == "--location"),
+            "curl must not follow redirects"
+        );
+        let r = a.iter().position(|x| x == "--resolve").expect("pinned");
+        assert_eq!(
+            a[r + 1],
+            "example.com:443:93.184.215.14,[2606:2800:21f:cb07::1]"
+        );
+        assert_eq!(
+            a[a.len() - 2..],
+            [
+                "--url".to_string(),
+                "https://example.com/a?b=[1]".to_string()
+            ]
+        );
+        assert!(
+            a.iter().any(|x| x == "If-None-Match: \"abc\"X-Evil: 1"),
+            "CR/LF stripped: {a:?}"
+        );
+        assert!(
+            !a.iter().any(|x| x.starts_with("If-Modified-Since")),
+            "empty values are skipped"
+        );
+        // the conditional headers ride on the first hop only
+        let hop = curl_args(
+            "https://example.com/",
+            "example.com",
+            443,
+            &pins,
+            &opts,
+            false,
+        );
+        assert!(!hop.iter().any(|x| x.starts_with("If-None-Match")));
+        // an IP literal needs no --resolve
+        let lit = curl_args(
+            "https://93.184.215.14/",
+            "93.184.215.14",
+            443,
+            &pins[..1],
+            &opts,
+            false,
+        );
+        assert!(!lit.iter().any(|x| x == "--resolve"));
+    }
+
+    #[test]
+    fn curl_output_becomes_a_response() {
+        let out = b"HTTP/2 301 \r\nlocation: https://example.com/b\r\ncontent-encoding: gzip\r\ncontent-length: 5\r\ntransfer-encoding: chunked\r\netag: \"x\"\r\n\r\nhello world";
+        let r = parse_curl_output(out, 5, false).unwrap();
+        assert_eq!(r.status, 301);
+        assert_eq!(r.header("location"), Some("https://example.com/b"));
+        assert_eq!(r.header("etag"), Some("\"x\""));
+        assert_eq!(
+            r.header("content-encoding"),
+            None,
+            "curl already decoded the body"
+        );
+        assert_eq!(r.header("transfer-encoding"), None);
+        assert_eq!(r.body, b"hello");
+        assert!(r.truncated && !r.reusable);
+        let ok = parse_curl_output(
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\r\n<p>x</p>",
+            100,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                ok.status,
+                ok.reason.as_str(),
+                ok.body.as_slice(),
+                ok.truncated
+            ),
+            (200, "OK", &b"<p>x</p>"[..], false)
+        );
+        assert!(parse_curl_output(b"garbage", 10, false).is_err());
+        assert!(parse_curl_output(b"SSH-2.0 200\r\n\r\n", 10, false).is_err());
     }
 }

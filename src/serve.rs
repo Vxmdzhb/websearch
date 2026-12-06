@@ -24,6 +24,8 @@
 //! [`crate::atom`]),
 //! `/images` + `/videos` (the media verticals, `?q=`), `/api/search` (JSON, the
 //! endpoint the PHP bridge calls; `?limit=`/`?page_size=`/`?sort=` supported),
+//! `/api/images` (the image vertical as JSON, `?q=&page=&limit=`),
+//! `/api/crawl` (what the last crawl run did, and how many seeds wait),
 //! `/suggest` (OpenSearch Suggestions JSON typeahead, `?q=`), `/about` +
 //! `/stats`, `/opensearch.xml`, `/metrics`, `/healthz`, `/style.css`,
 //! `/favicon.ico`.
@@ -1033,6 +1035,8 @@ impl SearchServer {
             "/images" => self.images_html(&params),
             "/videos" => self.videos_html(&params),
             "/api/search" => self.api_search(&params),
+            "/api/images" => self.api_images(&params),
+            "/api/crawl" => self.api_crawl(),
             "/api/exchange" => self.api_exchange(&params),
             "/api/exchange/status" => self.api_exchange_status(),
             "/api/site" => self.api_site(&params),
@@ -1458,6 +1462,84 @@ impl SearchServer {
                 "{\"error\":\"cannot write the seed file\"}".to_string(),
             ),
         }
+    }
+
+    /// `/api/images?q=&page=&limit=`: the image vertical as JSON, for a
+    /// front-end with its own page. `limit` is 1..=[`API_MAX_LIMIT`]
+    /// (default [`IMAGE_LIMIT`]); `has_more` says whether another page exists.
+    fn api_images(&self, params: &[(String, String)]) -> Resp {
+        let q = param(params, "q").unwrap_or("").trim().to_string();
+        let limit = param(params, "limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .map_or(IMAGE_LIMIT, |n| n.min(API_MAX_LIMIT));
+        let page = param(params, "page")
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(1)
+            .min(100);
+        let found = if q.is_empty() {
+            Vec::new()
+        } else {
+            // Twice as many rows as the page needs: the same picture on several
+            // pages is one result (its best-ranked row), so some rows go.
+            let ix = self.index.lock().expect("index mutex");
+            ix.image_search(&q, (page * limit + 1) * 2)
+        };
+        let mut seen = std::collections::HashSet::new();
+        let images: Vec<ImageResult> = found
+            .into_iter()
+            .filter(|im| seen.insert(im.src.clone()))
+            .collect();
+        let has_more = images.len() > page * limit;
+        let rows: Vec<String> = images
+            .into_iter()
+            .skip((page - 1) * limit)
+            .take(limit)
+            .map(|im| {
+                format!(
+                    "{{\"src\":{},\"alt\":{},\"title\":{},\"page_url\":{},\"host\":{}}}",
+                    jq(&im.src),
+                    jq(&im.alt),
+                    jq(&im.title),
+                    jq(&im.page_url),
+                    jq(&im.host)
+                )
+            })
+            .collect();
+        Resp::json(
+            200,
+            format!(
+                "{{\"query\":{},\"page\":{page},\"limit\":{limit},\"has_more\":{has_more},\"results\":[{}]}}",
+                jq(&q),
+                rows.join(",")
+            ),
+        )
+    }
+
+    /// `/api/crawl`: the crawler's report of its last run (`<db>.crawl.json`,
+    /// written by `crawl`; `null` when no run has written one), and how many
+    /// seed URLs the seed file holds (`null` without a seed inbox).
+    fn api_crawl(&self) -> Resp {
+        let last = self
+            .source
+            .as_ref()
+            .and_then(|(path, _)| std::fs::read_to_string(format!("{path}.crawl.json")).ok())
+            .map(|t| t.trim().to_string())
+            // Our own file, written whole by rename; anything that isn't an
+            // object is reported as no report rather than passed on.
+            .filter(|t| t.starts_with('{') && t.ends_with('}'))
+            .unwrap_or_else(|| "null".to_string());
+        let seeds = self.seed_inbox.as_ref().map_or("null".to_string(), |p| {
+            std::fs::read_to_string(p).map_or("0".to_string(), |t| {
+                t.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .count()
+                    .to_string()
+            })
+        });
+        Resp::json(200, format!("{{\"seeds\":{seeds},\"last\":{last}}}"))
     }
 
     /// `/api/explore?n=&seed=`: a random sample of the index's sites, small
@@ -1980,6 +2062,82 @@ mod tests {
             .route("GET", "/images?q=zzzz")
             .body
             .contains("No images matched"));
+    }
+
+    #[test]
+    fn api_images_pages_through_the_image_rows() {
+        let mut ix = Index::new();
+        let imgs: Vec<crate::htmlparse::Image> = (0..5)
+            .map(|i| crate::htmlparse::Image {
+                src: format!("https://ex.com/{i}.jpg"),
+                alt: format!("cat number {i} \"quoted\""),
+                title: String::new(),
+                context: String::new(),
+            })
+            .collect();
+        ix.replace_images(1, "https://ex.com/p", "ex.com", &imgs);
+        // The same picture on a second page is still one result.
+        ix.replace_images(2, "https://ex.com/q", "ex.com", &imgs[..1]);
+        let srv = SearchServer::new(Arc::new(Mutex::new(ix)), "http://x");
+        let r = srv.route("GET", "/api/images?q=cat&limit=2");
+        assert_eq!(r.status, 200);
+        assert!(r.body.starts_with("{\"query\":\"cat\",\"page\":1,\"limit\":2,\"has_more\":true,\"results\":[{\"src\":\"https://ex.com/"));
+        assert_eq!(r.body.matches("\"src\"").count(), 2);
+        assert!(r
+            .body
+            .contains("\"page_url\":\"https://ex.com/p\",\"host\":\"ex.com\""));
+        assert!(
+            r.body.contains("\\\"quoted\\\""),
+            "alt is JSON-escaped: {}",
+            r.body
+        );
+        let last = srv.route("GET", "/api/images?q=cat&limit=2&page=3").body;
+        assert!(last.contains("\"has_more\":false"));
+        assert_eq!(last.matches("\"src\"").count(), 1);
+        let none = srv.route("GET", "/api/images?q=").body;
+        assert_eq!(
+            none,
+            "{\"query\":\"\",\"page\":1,\"limit\":30,\"has_more\":false,\"results\":[]}"
+        );
+    }
+
+    #[test]
+    fn api_crawl_reports_the_last_run_and_the_seeds() {
+        let dir = std::env::temp_dir().join(format!("ws-crawl-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("index");
+        let seeds = dir.join("seeds.txt");
+        std::fs::write(
+            &seeds,
+            "# comment\nhttps://a.example/\n\nhttps://b.example/\n",
+        )
+        .unwrap();
+        let srv = SearchServer::new(Arc::new(Mutex::new(Index::new())), "http://x")
+            .with_store_path(db.to_string_lossy().to_string(), false)
+            .with_seed_inbox(&seeds);
+        // never crawled: no report
+        assert_eq!(srv.api_crawl().body, "{\"seeds\":2,\"last\":null}");
+        let report = "{\"started\":1,\"finished\":2,\"error\":\"\",\"fetched\":3}";
+        std::fs::write(
+            format!("{}.crawl.json", db.display()),
+            format!("{report}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            srv.api_crawl().body,
+            format!("{{\"seeds\":2,\"last\":{report}}}")
+        );
+        // a torn or foreign file is no report
+        std::fs::write(format!("{}.crawl.json", db.display()), "{\"started\":1,").unwrap();
+        assert_eq!(srv.api_crawl().body, "{\"seeds\":2,\"last\":null}");
+        // no seed inbox: seeds unknown
+        let bare = SearchServer::new(Arc::new(Mutex::new(Index::new())), "http://x");
+        assert_eq!(
+            bare.route("GET", "/api/crawl").body,
+            "{\"seeds\":null,\"last\":null}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
