@@ -25,7 +25,9 @@
 //! `/images` + `/videos` (the media verticals, `?q=`), `/api/search` (JSON, the
 //! endpoint the PHP bridge calls; `?limit=`/`?page_size=`/`?sort=` supported),
 //! `/api/images` (the image vertical as JSON, `?q=&page=&limit=`),
-//! `/api/crawl` (what the last crawl run did, and how many seeds wait),
+//! `/api/crawl` (what the last crawl run did, how many seeds wait, and a run
+//! asked for), `POST /api/crawl-now` (ask for a run: `<db>.crawl-now`, which a
+//! systemd path unit can watch),
 //! `/suggest` (OpenSearch Suggestions JSON typeahead, `?q=`), `/about` +
 //! `/stats`, `/opensearch.xml`, `/metrics`, `/healthz`, `/style.css`,
 //! `/favicon.ico`.
@@ -1012,6 +1014,9 @@ impl SearchServer {
             if s.path == "/api/seed" {
                 return self.api_seed(&parse_qsl(&s.query, true));
             }
+            if s.path == "/api/crawl-now" {
+                return self.api_crawl_now();
+            }
         }
         if method != "GET" && method != "HEAD" {
             return Resp::text(405, "method not allowed");
@@ -1539,7 +1544,40 @@ impl SearchServer {
                     .to_string()
             })
         });
-        Resp::json(200, format!("{{\"seeds\":{seeds},\"last\":{last}}}"))
+        let requested = self
+            .source
+            .as_ref()
+            .and_then(|(path, _)| std::fs::read_to_string(format!("{path}.crawl-now")).ok())
+            .and_then(|t| t.trim().parse::<u64>().ok())
+            .map_or("null".to_string(), |t| t.to_string());
+        Resp::json(
+            200,
+            format!("{{\"seeds\":{seeds},\"last\":{last},\"requested\":{requested}}}"),
+        )
+    }
+
+    /// `POST /api/crawl-now`: ask for a crawl run by leaving `<db>.crawl-now`
+    /// (the time asked) beside the index. Starting the run is the service
+    /// manager's: a systemd path unit on that file starts the crawl, and the
+    /// crawl removes the file as it starts. Asking twice keeps the first time.
+    /// Like `/api/seed`, this listens on loopback for the site only.
+    fn api_crawl_now(&self) -> Resp {
+        let Some((path, _)) = &self.source else {
+            return Resp::json(404, "{\"error\":\"no index on disk\"}".to_string());
+        };
+        let file = format!("{path}.crawl-now");
+        if let Ok(t) = std::fs::read_to_string(&file) {
+            if let Ok(at) = t.trim().parse::<u64>() {
+                return Resp::json(200, format!("{{\"requested\":{at},\"already\":true}}"));
+            }
+        }
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        match crawlcore::atomicfile::write_atomic(&file, at.to_string().as_bytes()) {
+            Ok(()) => Resp::json(200, format!("{{\"requested\":{at},\"already\":false}}")),
+            Err(_) => Resp::json(500, "{\"error\":\"cannot write the request\"}".to_string()),
+        }
     }
 
     /// `/api/explore?n=&seed=`: a random sample of the index's sites, small
@@ -2117,7 +2155,10 @@ mod tests {
             .with_store_path(db.to_string_lossy().to_string(), false)
             .with_seed_inbox(&seeds);
         // never crawled: no report
-        assert_eq!(srv.api_crawl().body, "{\"seeds\":2,\"last\":null}");
+        assert_eq!(
+            srv.api_crawl().body,
+            "{\"seeds\":2,\"last\":null,\"requested\":null}"
+        );
         let report = "{\"started\":1,\"finished\":2,\"error\":\"\",\"fetched\":3}";
         std::fs::write(
             format!("{}.crawl.json", db.display()),
@@ -2126,16 +2167,49 @@ mod tests {
         .unwrap();
         assert_eq!(
             srv.api_crawl().body,
-            format!("{{\"seeds\":2,\"last\":{report}}}")
+            format!("{{\"seeds\":2,\"last\":{report},\"requested\":null}}")
         );
         // a torn or foreign file is no report
         std::fs::write(format!("{}.crawl.json", db.display()), "{\"started\":1,").unwrap();
-        assert_eq!(srv.api_crawl().body, "{\"seeds\":2,\"last\":null}");
+        assert_eq!(
+            srv.api_crawl().body,
+            "{\"seeds\":2,\"last\":null,\"requested\":null}"
+        );
+        // asking for a run: once, kept, and shown
+        let first = srv.route("POST", "/api/crawl-now").body;
+        assert!(
+            first.starts_with("{\"requested\":") && first.ends_with(",\"already\":false}"),
+            "{first}"
+        );
+        let at = first
+            .trim_start_matches("{\"requested\":")
+            .split(',')
+            .next()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            srv.route("POST", "/api/crawl-now").body,
+            format!("{{\"requested\":{at},\"already\":true}}")
+        );
+        assert!(srv
+            .api_crawl()
+            .body
+            .ends_with(&format!(",\"requested\":{at}}}")));
+        assert_eq!(
+            srv.route("GET", "/api/crawl-now").status,
+            404,
+            "asking is a POST"
+        );
         // no seed inbox: seeds unknown
         let bare = SearchServer::new(Arc::new(Mutex::new(Index::new())), "http://x");
         assert_eq!(
             bare.route("GET", "/api/crawl").body,
-            "{\"seeds\":null,\"last\":null}"
+            "{\"seeds\":null,\"last\":null,\"requested\":null}"
+        );
+        assert_eq!(
+            bare.route("POST", "/api/crawl-now").status,
+            404,
+            "no index on disk, nothing to crawl into"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

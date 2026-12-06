@@ -1059,6 +1059,10 @@ fn read_index_for(db: &str, store: StoreKind) -> Result<Index, String> {
 // ---------------------------------------------------------------------------
 
 async fn run_crawl(a: CrawlArgs) -> ExitCode {
+    // A run asked for from the admin page (`serve`'s /api/crawl-now) starts
+    // here: the request is answered, so it goes, before anything can fail
+    // (a request left behind would start run after run).
+    let _ = std::fs::remove_file(format!("{}.crawl-now", a.db));
     let _writer = match crawlcore::storefile::WriterLease::acquire(&a.db) {
         Ok(lease) => lease,
         Err(e) => {
@@ -1072,6 +1076,9 @@ async fn run_crawl(a: CrawlArgs) -> ExitCode {
     if a.curl.is_some() {
         crate::fetcher::set_https_helper(a.curl.clone());
     }
+    status.https_via = crate::fetcher::https_helper_path()
+        .unwrap_or("")
+        .to_string();
     let seeds = match read_seeds(a.seeds_file.as_deref(), &a.seeds) {
         Ok(s) => s,
         Err(msg) => {
@@ -1277,6 +1284,8 @@ struct RunStatus {
     docs: u64,
     hosts: u64,
     problems: Vec<crate::HostFailures>,
+    /// The curl HTTPS pages go through; empty: none, so HTTPS pages fail.
+    https_via: String,
 }
 
 impl RunStatus {
@@ -1295,6 +1304,7 @@ impl RunStatus {
             docs: 0,
             hosts: 0,
             problems: Vec::new(),
+            https_via: String::new(),
         }
     }
 
@@ -1329,7 +1339,7 @@ impl RunStatus {
         format!(
             "{{\"started\":{},\"finished\":{},\"error\":{},\"seeded\":{},\"requeued\":{},\
 \"fetched\":{},\"indexed\":{},\"skipped\":{},\"errors\":{},\"robots_blocked\":{},\
-\"unchanged\":{},\"dups\":{},\"docs\":{},\"hosts\":{},\"problems\":[{}]}}",
+\"unchanged\":{},\"dups\":{},\"docs\":{},\"hosts\":{},\"https_via\":{},\"problems\":[{}]}}",
             self.started.floor(),
             self.finished
                 .map_or("null".to_string(), |f| f.floor().to_string()),
@@ -1345,6 +1355,7 @@ impl RunStatus {
             s.dups,
             self.docs,
             self.hosts,
+            jq(&self.https_via),
             problems.join(",")
         )
     }
@@ -2247,6 +2258,10 @@ mod tests {
         let running = std::fs::read_to_string(format!("{db}.crawl.json")).unwrap();
         assert!(running.contains("\"finished\":null"), "{running}");
         assert!(running.contains("\"seeded\":2"));
+        assert!(
+            running.contains("\"https_via\":\"\""),
+            "no curl named: {running}"
+        );
         st.stats = CrawlStats {
             fetched: 7,
             errors: 1,

@@ -18,7 +18,11 @@ build, so the crawler fetches HTTPS pages through the system's curl:
 
     websearch crawl --curl /usr/bin/curl …      # or WEBSEARCH_CURL=/usr/bin/curl
 
-Without one, HTTPS pages fail ("HTTPS needs curl"), which is most of the web.
+Without either, the crawler uses the first `curl` on `PATH` or in
+`/run/current-system/sw/bin`, `/usr/bin`, `/bin` or `/usr/local/bin`, and hands
+it the system's CA bundle unless `CURL_CA_BUNDLE` or `SSL_CERT_FILE` names one.
+With no curl at all, HTTPS pages fail ("HTTPS needs curl"), which is most of the
+web. The crawl report says which curl was used (`https_via`).
 The SSRF guard still decides: the crawler resolves and vets the host itself and
 pins curl to those addresses (`--resolve`); curl follows no redirect (each hop
 comes back to be vetted), reads no `.curlrc` and uses no proxy.
@@ -29,6 +33,10 @@ Each `crawl` run leaves a report beside the index, `<db>.crawl.json`: when it
 ran, what it fetched, indexed and failed, and the sites whose pages failed, with
 an example and why. `serve` shows it at `/api/crawl`, with the number of seeds
 waiting in `--seed-inbox`.
+
+`POST /api/crawl-now` asks for a run: it leaves `<db>.crawl-now` beside the
+index, and the crawl removes it as it starts. Starting the run is the service
+manager's job; with systemd, a path unit on that file starts the crawl service.
 
 ## Sharing an index with installs you trust
 

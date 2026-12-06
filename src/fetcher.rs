@@ -10,9 +10,10 @@
 //!
 //! This is the async analogue of the Python `httpclient.fetch`. The standard
 //! library has no TLS, and a TLS crate would break the zero-dependency
-//! invariant, so HTTPS goes through the system's `curl` when one is named
-//! ([`set_https_helper`], the crawl's `--curl PATH`, or `WEBSEARCH_CURL`); without
-//! one HTTPS is refused. The SSRF gate holds there too: this side resolves and
+//! invariant, so HTTPS goes through the system's `curl`: the one named
+//! ([`set_https_helper`], the crawl's `--curl PATH`, or `WEBSEARCH_CURL`), else
+//! the first `curl` on `PATH` or in the usual places; with none, HTTPS is
+//! refused. The SSRF gate holds there too: this side resolves and
 //! vets the host exactly as for HTTP, and curl is pinned to those addresses
 //! (`--resolve`), follows no redirect itself (every hop comes back here to be
 //! vetted), reads no config file and uses no proxy.
@@ -32,7 +33,27 @@ use tokio::net::TcpStream;
 
 /// The error a page over HTTPS gets when no curl was named.
 pub const NO_HTTPS: &str =
-    "HTTPS needs curl: start the crawl with --curl PATH (or set WEBSEARCH_CURL)";
+    "HTTPS needs curl, and none was found: install curl, or name one with --curl PATH (or WEBSEARCH_CURL)";
+
+/// Where a `curl` is looked for when none is named, after `PATH`: the usual
+/// places, NixOS's system profile first (a systemd unit's `PATH` there holds
+/// only a few packages).
+const CURL_PLACES: [&str; 4] = [
+    "/run/current-system/sw/bin",
+    "/usr/bin",
+    "/bin",
+    "/usr/local/bin",
+];
+
+/// The system's CA bundle, handed to curl when nothing in the environment
+/// names one (`CURL_CA_BUNDLE`, `SSL_CERT_FILE`): a sandboxed unit has none of
+/// the login environment that points there, and curl's own default depends
+/// on how it was built.
+const CA_BUNDLES: [&str; 3] = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
+];
 
 static HTTPS_HELPER: OnceLock<Option<String>> = OnceLock::new();
 
@@ -43,15 +64,56 @@ pub fn set_https_helper(path: Option<String>) {
 }
 
 /// The curl HTTPS goes through: the one [`set_https_helper`] named, else
-/// `WEBSEARCH_CURL`, else none.
+/// `WEBSEARCH_CURL`, else the first executable `curl` on `PATH` or in
+/// [`CURL_PLACES`], else none.
 fn https_helper() -> Option<&'static str> {
     HTTPS_HELPER
         .get_or_init(|| {
             std::env::var("WEBSEARCH_CURL")
                 .ok()
                 .filter(|p| !p.trim().is_empty())
+                .or_else(|| find_curl(std::env::var("PATH").ok().as_deref(), &CURL_PLACES))
         })
         .as_deref()
+}
+
+/// The curl HTTPS pages go through, if any (for the crawl report).
+#[must_use]
+pub fn https_helper_path() -> Option<&'static str> {
+    https_helper()
+}
+
+/// The first executable `curl` in the directories of `path` (a `PATH`), then
+/// in `places`. Only absolute directories count: a relative `PATH` entry
+/// would make the answer depend on the working directory.
+fn find_curl(path: Option<&str>, places: &[&str]) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    path.unwrap_or("")
+        .split(':')
+        .chain(places.iter().copied())
+        .filter(|d| d.starts_with('/'))
+        .map(|d| format!("{}/curl", d.trim_end_matches('/')))
+        .find(|f| {
+            std::fs::metadata(f).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
+/// The CA bundle to name to curl: none when the environment already names
+/// one (curl reads it), else the first of [`CA_BUNDLES`] that exists.
+fn ca_bundle() -> Option<&'static str> {
+    static CA: OnceLock<Option<&'static str>> = OnceLock::new();
+    *CA.get_or_init(|| {
+        let named = ["CURL_CA_BUNDLE", "SSL_CERT_FILE"]
+            .iter()
+            .any(|v| std::env::var(v).is_ok_and(|p| !p.is_empty()));
+        if named {
+            return None;
+        }
+        CA_BUNDLES
+            .iter()
+            .copied()
+            .find(|f| std::path::Path::new(f).is_file())
+    })
 }
 
 /// The arguments for one HTTPS GET through curl, pinned to `pins` (vetted
@@ -192,7 +254,12 @@ async fn https_get(
         .await
         .map_err(|e| e.to_string())?;
     let pins: Vec<IpAddr> = addrs.iter().map(SafeIp::addr).collect();
-    let args = curl_args(url, host, port, &pins, opts, send_extra);
+    let mut args = curl_args(url, host, port, &pins, opts, send_extra);
+    if let Some(ca) = ca_bundle() {
+        // Before `--url`, which stays last.
+        let at = args.len() - 2;
+        args.splice(at..at, ["--cacert".to_string(), ca.to_string()]);
+    }
     let max_bytes = opts.max_bytes;
     let curl = curl.to_string();
     tokio::task::spawn_blocking(move || run_curl(&curl, &args, max_bytes))
@@ -1089,6 +1156,51 @@ mod curl_tests {
             false,
         );
         assert!(!lit.iter().any(|x| x == "--resolve"));
+    }
+
+    #[test]
+    fn curl_is_found_on_path_then_in_the_usual_places() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("ws-find-curl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (a, b, c) = (base.join("a"), base.join("b"), base.join("c"));
+        for d in [&a, &b, &c] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // a: a curl that isn't executable; b: a real one; c: another, later
+        std::fs::write(a.join("curl"), "").unwrap();
+        std::fs::set_permissions(a.join("curl"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        for d in [&b, &c] {
+            std::fs::write(d.join("curl"), "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(d.join("curl"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let (a, b, c) = (
+            a.to_string_lossy().to_string(),
+            b.to_string_lossy().to_string(),
+            c.to_string_lossy().to_string(),
+        );
+        let path = format!("relative/dir:{a}:{b}");
+        assert_eq!(
+            super::find_curl(Some(&path), &[c.as_str()]),
+            Some(format!("{b}/curl"))
+        );
+        assert_eq!(
+            super::find_curl(Some(&a), &[c.as_str()]),
+            Some(format!("{c}/curl")),
+            "then the usual places"
+        );
+        assert_eq!(
+            super::find_curl(None, &[a.as_str()]),
+            None,
+            "not executable: not a curl"
+        );
+        assert_eq!(
+            super::find_curl(Some("bin:."), &[]),
+            None,
+            "relative directories never count"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
