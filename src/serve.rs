@@ -1611,18 +1611,26 @@ impl SearchServer {
     fn api_hosts(&self, params: &[(String, String)]) -> Resp {
         let q = param(params, "q").unwrap_or("").trim().to_ascii_lowercase();
         let (page, limit) = paging(params);
-        let mut rows: Vec<(String, usize, f64)> = {
+        // Per site: its pages, the last fetch, and the title of its front page
+        // (the page with the shortest address, the root when it was fetched).
+        let mut rows: Vec<(String, usize, f64, String)> = {
             let ix = self.index.lock().expect("index mutex");
-            let mut by: std::collections::HashMap<&str, (usize, f64)> =
+            let mut by: std::collections::HashMap<&str, (usize, f64, &str, &str)> =
                 std::collections::HashMap::new();
             for d in ix.all_docs() {
-                let e = by.entry(d.host.as_str()).or_insert((0, 0.0));
+                let e =
+                    by.entry(d.host.as_str())
+                        .or_insert((0, 0.0, d.url.as_str(), d.title.as_str()));
                 e.0 += 1;
                 e.1 = e.1.max(d.fetched_at);
+                if (d.url.len(), d.url.as_str()) < (e.2.len(), e.2) {
+                    e.2 = d.url.as_str();
+                    e.3 = d.title.as_str();
+                }
             }
             by.into_iter()
                 .filter(|(h, _)| q.is_empty() || h.to_ascii_lowercase().contains(&q))
-                .map(|(h, (n, t))| (h.to_string(), n, t))
+                .map(|(h, (n, t, _, title))| (h.to_string(), n, t, title.to_string()))
                 .collect()
         };
         if param(params, "sort") == Some("host") {
@@ -1635,10 +1643,11 @@ impl SearchServer {
             .into_iter()
             .skip((page - 1) * limit)
             .take(limit)
-            .map(|(h, n, t)| {
+            .map(|(h, n, t, title)| {
                 format!(
-                    "{{\"host\":{},\"pages\":{n},\"last_fetched\":{}}}",
+                    "{{\"host\":{},\"title\":{},\"pages\":{n},\"last_fetched\":{}}}",
                     jq(&h),
+                    jq(&title),
                     t.floor()
                 )
             })
@@ -3264,11 +3273,11 @@ href='/search?q=rust&amp;format=atom'>"
 
         // what is in it
         let hosts = srv.route("GET", "/api/hosts").body;
-        assert!(hosts.starts_with("{\"total\":4,\"page\":1,\"limit\":50,\"hosts\":[{\"host\":\"keepers.example\",\"pages\":2,\"last_fetched\":14}"), "{hosts}");
+        assert!(hosts.starts_with("{\"total\":4,\"page\":1,\"limit\":50,\"hosts\":[{\"host\":\"keepers.example\",\"title\":\"lighthouse keepers\",\"pages\":2,\"last_fetched\":14}"), "{hosts}");
         let by_name = srv
             .route("GET", "/api/hosts?sort=host&q=REDDIT&limit=1&page=2")
             .body;
-        assert_eq!(by_name, "{\"total\":3,\"page\":2,\"limit\":1,\"hosts\":[{\"host\":\"reddit.com\",\"pages\":1,\"last_fetched\":12}]}");
+        assert_eq!(by_name, "{\"total\":3,\"page\":2,\"limit\":1,\"hosts\":[{\"host\":\"reddit.com\",\"title\":\"front page lighthouse\",\"pages\":1,\"last_fetched\":12}]}");
         let pages = srv
             .route("GET", "/api/pages?host=keepers.example&q=LOG")
             .body;
