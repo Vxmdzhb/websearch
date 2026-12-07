@@ -1611,8 +1611,9 @@ impl SearchServer {
     fn api_hosts(&self, params: &[(String, String)]) -> Resp {
         let q = param(params, "q").unwrap_or("").trim().to_ascii_lowercase();
         let (page, limit) = paging(params);
-        // Per site: its pages, the last fetch, and the title of its front page
-        // (the page with the shortest address, the root when it was fetched).
+        // Per site: its pages, the last fetch, and its title: of its titled
+        // page with the shortest address (the root, when it was fetched and
+        // has a title).
         let mut rows: Vec<(String, usize, f64, String)> = {
             let ix = self.index.lock().expect("index mutex");
             let mut by: std::collections::HashMap<&str, (usize, f64, &str, &str)> =
@@ -1623,9 +1624,11 @@ impl SearchServer {
                         .or_insert((0, 0.0, d.url.as_str(), d.title.as_str()));
                 e.0 += 1;
                 e.1 = e.1.max(d.fetched_at);
-                if (d.url.len(), d.url.as_str()) < (e.2.len(), e.2) {
+                if (d.title.trim().is_empty(), d.url.len(), d.url.as_str())
+                    < (e.3.trim().is_empty(), e.2.len(), e.2)
+                {
                     e.2 = d.url.as_str();
-                    e.3 = d.title.as_str();
+                    e.3 = d.title.trim();
                 }
             }
             by.into_iter()
@@ -3230,6 +3233,36 @@ href='/search?q=rust&amp;format=atom'>"
         assert!(!atom.contains("&#x27;"));
         assert!(atom.contains("<id>http://x.example/p?a=1&amp;b=2</id>"));
     }
+    #[test]
+    fn a_site_is_named_by_its_shortest_titled_page() {
+        let mut ix = Index::new();
+        for (url, title) in [
+            ("https://a.example/", "  "),
+            ("https://a.example/about", "About A"),
+            ("https://a.example/a/much/longer", "Deep"),
+            ("https://b.example/x", ""),
+        ] {
+            ix.upsert_document(
+                url,
+                DocFields {
+                    title,
+                    body: "words",
+                    host: url.split('/').nth(2).unwrap_or(""),
+                    fetched_at: 5.0,
+                    http_status: 200,
+                    ..DocFields::default()
+                },
+            );
+        }
+        let srv = SearchServer::new(Arc::new(Mutex::new(ix)), "");
+        let body = srv.route("GET", "/api/hosts?sort=host").body;
+        assert!(
+            body.contains("{\"host\":\"a.example\",\"title\":\"About A\",\"pages\":3")
+                && body.contains("{\"host\":\"b.example\",\"title\":\"\",\"pages\":1"),
+            "{body}"
+        );
+    }
+
     #[test]
     fn the_admin_lists_the_index_and_takes_sites_out() {
         let base = std::env::temp_dir().join(format!("web-admin-index-{}", std::process::id()));

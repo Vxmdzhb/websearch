@@ -37,7 +37,7 @@ waiting in `--seed-inbox`.
 ## What the admin sees and takes out
 
 `serve` lists the index for the site's admin pages, on loopback only:
-`/api/hosts?q=&sort=&page=&limit=` (each site, the title of its front page, its pages, when last fetched),
+`/api/hosts?q=&sort=&page=&limit=` (each site, its title: of its shortest page that has one; its pages, when last fetched),
 `/api/pages?host=&q=&page=&limit=` (the pages, by address) and `/api/seeds` (the
 seed file); `POST /api/seeds/remove?url=` takes seeds out.
 
