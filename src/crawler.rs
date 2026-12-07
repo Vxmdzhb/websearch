@@ -381,6 +381,12 @@ mod net_impl {
             &self.core.fr
         }
 
+        /// The frontier, mutably (to set what it must never queue).
+        #[must_use]
+        pub fn frontier_mut(&mut self) -> &mut Frontier {
+            &mut self.core.fr
+        }
+
         /// The run statistics.
         #[must_use]
         pub fn stats(&self) -> &CrawlStats {

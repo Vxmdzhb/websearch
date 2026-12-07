@@ -313,6 +313,54 @@ pub fn append_seeds(path: &Path, urls: &[&str]) -> Result<SeedOutcome, SeedError
     Ok(out)
 }
 
+/// The seed file's URLs, in order, without comments and blank lines (a
+/// missing file is none). Capped at [`SEED_FILE_MAX`] bytes read.
+#[must_use]
+pub fn read_seeds(path: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Take from the seed file every URL `drop` says to, keeping comments and
+/// order; returns how many lines went. Under the same lock as
+/// [`append_seeds`], and saved by rename.
+///
+/// # Errors
+/// The filesystem's.
+pub fn remove_seeds(path: &Path, mut drop: impl FnMut(&str) -> bool) -> io::Result<usize> {
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(path)?;
+    lock.lock()?;
+    let text = std::fs::read_to_string(path)?;
+    let mut removed = 0;
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let t = line.trim();
+        if !t.is_empty() && !t.starts_with('#') {
+            let canon = canonicalize(t, None).unwrap_or_else(|| t.to_string());
+            if drop(&canon) {
+                removed += 1;
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if removed > 0 {
+        crawlcore::atomicfile::write_atomic(path, out.as_bytes())?;
+    }
+    Ok(removed)
+}
+
 /// One site in an [`explore`] sample.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExploreSite {

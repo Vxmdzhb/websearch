@@ -1168,6 +1168,27 @@ async fn run_crawl(a: CrawlArgs) -> ExitCode {
     if segmented.is_some() && !crawler.index().is_tracking_changes() {
         crawler.index_mut().track_changes(true);
     }
+    // What the admin took out (`<db>.excluded`): deleted from the index now,
+    // and never queued again this run, from a seed, a link or a recrawl.
+    let excluded = crate::exclude::Exclusions::load(&a.db);
+    if !excluded.is_empty() {
+        let removed = crawler
+            .index_mut()
+            .remove_where(|d| excluded.excludes(&d.url, &d.host));
+        if removed > 0 {
+            println!("removed {removed} excluded page(s)");
+            status.removed = removed as u64;
+            // No document tombstones in the segmented store: save it whole.
+            if let Some(seg) = segmented.as_mut() {
+                if let Err(e) = seg.write_whole(crawler.index_mut()) {
+                    eprintln!("{}", segindex::describe(&e));
+                    status.fail(&segindex::describe(&e));
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        crawler.frontier_mut().set_excluded(excluded);
+    }
     let seed_refs: Vec<&str> = seeds.iter().map(String::as_str).collect();
     let added = if seeds.is_empty() {
         0
@@ -1280,6 +1301,8 @@ struct RunStatus {
     error: String,
     seeded: u64,
     requeued: u64,
+    /// Pages deleted because the admin excluded them.
+    removed: u64,
     stats: CrawlStats,
     docs: u64,
     hosts: u64,
@@ -1300,6 +1323,7 @@ impl RunStatus {
             error: String::new(),
             seeded: 0,
             requeued: 0,
+            removed: 0,
             stats: CrawlStats::default(),
             docs: 0,
             hosts: 0,
@@ -1337,7 +1361,7 @@ impl RunStatus {
             })
             .collect();
         format!(
-            "{{\"started\":{},\"finished\":{},\"error\":{},\"seeded\":{},\"requeued\":{},\
+            "{{\"started\":{},\"finished\":{},\"error\":{},\"seeded\":{},\"requeued\":{},\"removed\":{},\
 \"fetched\":{},\"indexed\":{},\"skipped\":{},\"errors\":{},\"robots_blocked\":{},\
 \"unchanged\":{},\"dups\":{},\"docs\":{},\"hosts\":{},\"https_via\":{},\"problems\":[{}]}}",
             self.started.floor(),
@@ -1346,6 +1370,7 @@ impl RunStatus {
             jq(&self.error),
             self.seeded,
             self.requeued,
+            self.removed,
             s.fetched,
             s.indexed,
             s.skipped,

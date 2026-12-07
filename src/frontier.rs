@@ -86,6 +86,11 @@ pub struct Frontier {
     seq: u64,
     hosts: HashMap<String, HostState>,
     meta: HashMap<String, String>,
+    /// What the admin took out of the index: never queued ([`crate::exclude`]).
+    /// Set for each run, not saved with the frontier.
+    /// Boxed: the frontier lives inside the crawl's futures, whose size is
+    /// stack in a debug build.
+    excluded: Option<Box<crate::exclude::Exclusions>>,
 }
 
 impl Frontier {
@@ -97,9 +102,20 @@ impl Frontier {
 
     // ---- queueing ---------------------------------------------------------
 
-    /// Add a URL if not already known. Returns `true` if it was newly queued.
+    /// Never queue what `excluded` names (the admin's removals).
+    pub fn set_excluded(&mut self, excluded: crate::exclude::Exclusions) {
+        self.excluded = (!excluded.is_empty()).then(|| Box::new(excluded));
+    }
+
+    /// Add a URL if not already known and not excluded. Returns `true` if it
+    /// was newly queued.
     pub fn add(&mut self, url: &str, host: &str, depth: i64) -> bool {
-        if self.entries.contains_key(url) {
+        if self.entries.contains_key(url)
+            || self
+                .excluded
+                .as_ref()
+                .is_some_and(|x| x.excludes(url, host))
+        {
             return false;
         }
         let added_at = self.seq as f64;
@@ -423,6 +439,18 @@ fn consider(best: &mut Option<(String, i64, f64)>, url: &str, depth: i64, added_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn excluded_sites_and_pages_are_never_queued() {
+        let mut f = Frontier::new();
+        let x = crate::exclude::Exclusions::parse("host reddit.com\nurl https://ex.com/no\n");
+        f.set_excluded(x);
+        assert!(!f.add("https://old.reddit.com/r/a", "old.reddit.com", 0));
+        assert!(!f.add("https://reddit.com:443/", "reddit.com:443", 0));
+        assert!(!f.add("https://ex.com/no", "ex.com", 0));
+        assert!(f.add("https://ex.com/yes", "ex.com", 0));
+        assert!(f.add("https://notreddit.com/", "notreddit.com", 0));
+    }
 
     #[test]
     fn failures_by_host_counts_errors_and_robots() {

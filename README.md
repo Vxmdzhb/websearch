@@ -34,6 +34,19 @@ ran, what it fetched, indexed and failed, and the sites whose pages failed, with
 an example and why. `serve` shows it at `/api/crawl`, with the number of seeds
 waiting in `--seed-inbox`.
 
+## What the admin sees and takes out
+
+`serve` lists the index for the site's admin pages, on loopback only:
+`/api/hosts?q=&sort=&page=&limit=` (each site, its pages, when last fetched),
+`/api/pages?host=&q=&page=&limit=` (the pages, by address) and `/api/seeds` (the
+seed file); `POST /api/seeds/remove?url=` takes seeds out.
+
+`POST /api/exclude?host=` (a site and its subdomains) or `?url=` (one page)
+takes it out of the index, through `<db>.excluded`: `serve` drops it from every
+answer at once, the next `crawl` deletes it from the stored index and never
+queues it again, and a host's seeds leave the seed file. `POST /api/allow` with
+the same parameter gives it back to the crawl; `/api/excluded` lists them.
+
 `POST /api/crawl-now` asks for a run: it leaves `<db>.crawl-now` beside the
 index, and the crawl removes it as it starts. Starting the run is the service
 manager's job; with systemd, a path unit on that file starts the crawl service.

@@ -178,7 +178,7 @@ async fn multiworker_indexes_same_set_as_single_worker() {
     let mut cr = Crawler::new(cfg);
     let seed = format!("http://127.0.0.1:{port}/");
     assert_eq!(cr.add_seeds(&[&seed]), 1);
-    let stats = cr.run(Some(100)).await;
+    let stats = Box::pin(cr.run(Some(100))).await;
     server.abort();
 
     assert_indexed_the_allowed_set(&cr, port, &stats);
@@ -199,7 +199,7 @@ async fn keep_alive_indexes_same_set() {
     let mut cr = Crawler::new(cfg);
     let seed = format!("http://127.0.0.1:{port}/");
     cr.add_seeds(&[&seed]);
-    let stats = cr.run(Some(100)).await;
+    let stats = Box::pin(cr.run(Some(100))).await;
     server.abort();
 
     assert_indexed_the_allowed_set(&cr, port, &stats);
@@ -220,7 +220,7 @@ async fn multiworker_keep_alive_indexes_same_set() {
     let mut cr = Crawler::new(cfg);
     let seed = format!("http://127.0.0.1:{port}/");
     cr.add_seeds(&[&seed]);
-    let stats = cr.run(Some(100)).await;
+    let stats = Box::pin(cr.run(Some(100))).await;
     server.abort();
 
     assert_indexed_the_allowed_set(&cr, port, &stats);
@@ -254,7 +254,7 @@ async fn multiworker_indexes_same_set_under_real_parallelism() {
     let mut cr = Crawler::new(cfg);
     let seed = format!("http://127.0.0.1:{port}/");
     cr.add_seeds(&[&seed]);
-    let stats = cr.run(Some(100)).await;
+    let stats = Box::pin(cr.run(Some(100))).await;
     server.abort();
 
     assert_indexed_the_allowed_set(&cr, port, &stats);
@@ -275,7 +275,7 @@ async fn keep_alive_crawl_is_ssrf_gated() {
     let mut cr = Crawler::new(cfg);
     let seed = format!("http://127.0.0.1:{port}/");
     cr.add_seeds(&[&seed]);
-    let stats = cr.run(Some(100)).await;
+    let stats = Box::pin(cr.run(Some(100))).await;
     server.abort();
 
     assert_eq!(cr.index().doc_count(), 0);
@@ -288,6 +288,8 @@ async fn keep_alive_crawl_is_ssrf_gated() {
 
 #[tokio::test]
 async fn keep_alive_reuses_connections() {
+    // Each crawl's future goes on the heap (Box::pin): two crawlers held on one
+    // test thread's stack are near its 2 MiB in a debug build.
     // Keep-alive reuses one pooled socket for many same-host requests, so it opens
     // strictly fewer connections than a fresh-per-request crawl over the same site.
     // Deterministic (single worker, sequential fetches) — no sleeps, no flakiness.
@@ -299,7 +301,7 @@ async fn keep_alive_reuses_connections() {
     cfg1.keep_alive = true;
     let mut cr1 = Crawler::new(cfg1);
     cr1.add_seeds(&[&format!("http://127.0.0.1:{p1}/")]);
-    cr1.run(Some(100)).await;
+    Box::pin(cr1.run(Some(100))).await;
     s1.abort();
     let keep_alive_conns = c1.load(Ordering::SeqCst);
 
@@ -310,7 +312,7 @@ async fn keep_alive_reuses_connections() {
     // keep_alive defaults to false → Connection: close → one connection per fetch.
     let mut cr2 = Crawler::new(crawl_config(p2, true));
     cr2.add_seeds(&[&format!("http://127.0.0.1:{p2}/")]);
-    cr2.run(Some(100)).await;
+    Box::pin(cr2.run(Some(100))).await;
     s2.abort();
     let closed_conns = c2.load(Ordering::SeqCst);
 

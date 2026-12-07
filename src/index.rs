@@ -581,6 +581,37 @@ impl Index {
         }
     }
 
+    /// Delete every document `drop` says to, with its images, videos and the
+    /// link edges from or to it; returns how many went. For the admin's
+    /// removals ([`crate::exclude`]): rare, so this is a plain sweep.
+    ///
+    /// Deletions are not in the change log (the segmented store has no document
+    /// tombstones): an index that lost documents is saved whole
+    /// ([`crate::segindex::SegmentedIndex::write_whole`]).
+    pub fn remove_where(&mut self, mut drop: impl FnMut(&Document) -> bool) -> usize {
+        let gone: Vec<(i64, String)> = self
+            .docs
+            .values()
+            .filter(|d| drop(d))
+            .map(|d| (d.id, d.url.clone()))
+            .collect();
+        if gone.is_empty() {
+            return 0;
+        }
+        let ids: HashSet<i64> = gone.iter().map(|(id, _)| *id).collect();
+        let urls: HashSet<&str> = gone.iter().map(|(_, u)| u.as_str()).collect();
+        for (id, url) in &gone {
+            self.docs.remove(id);
+            self.url_to_id.remove(url);
+        }
+        self.images.retain(|im| !ids.contains(&im.doc_id));
+        self.videos.retain(|v| !ids.contains(&v.doc_id));
+        self.links
+            .retain(|(src, dst), _| !urls.contains(src.as_str()) && !urls.contains(dst.as_str()));
+        self.invalidate_derived();
+        gone.len()
+    }
+
     /// True if any document has this `content_hash`.
     #[must_use]
     pub fn hash_exists(&self, chash: &str) -> bool {
@@ -1769,6 +1800,53 @@ mod tests {
         let h = content_hash(&["a", "b", "c"]);
         assert_eq!(h.len(), 64);
         assert_ne!(content_hash(&["a", "b"]), content_hash(&["ab", ""]));
+    }
+
+    #[test]
+    fn removing_documents_takes_their_text_images_and_links() {
+        let mut ix = Index::new();
+        for (u, h) in [
+            ("http://a/1", "a"),
+            ("http://a/2", "a"),
+            ("http://b/1", "b"),
+        ] {
+            ix.upsert_document(
+                u,
+                DocFields {
+                    title: "harbour",
+                    body: "harbour lights",
+                    host: h,
+                    ..fields(1.0)
+                },
+            );
+        }
+        let id = ix.get_doc("http://a/1").unwrap().id;
+        ix.replace_images(
+            id,
+            "http://a/1",
+            "a",
+            &[crate::htmlparse::Image {
+                src: "http://a/i.png".into(),
+                alt: "harbour".into(),
+                title: String::new(),
+                context: String::new(),
+            }],
+        );
+        ix.add_links("http://b/1", &[("http://a/1".to_string(), false)]);
+        let found = |ix: &Index| {
+            crate::ranking::search(ix, "harbour", &crate::ranking::SearchOpts::default()).total
+        };
+        assert_eq!(found(&ix), 3, "searched before: the derived index is built");
+        assert_eq!(ix.remove_where(|d| d.host == "a"), 2);
+        assert_eq!(ix.remove_where(|d| d.host == "a"), 0);
+        assert_eq!(ix.doc_count(), 1);
+        assert!(ix.get_doc("http://a/1").is_none());
+        assert!(ix.image_search("harbour", 10).is_empty());
+        assert_eq!(ix.link_edges().count(), 0);
+        assert_eq!(found(&ix), 1, "search no longer finds what went");
+        // and a snapshot round trip doesn't bring anything back
+        let back = Index::restore(&ix.snapshot()).unwrap();
+        assert_eq!(back.doc_count(), 1);
     }
 
     #[test]

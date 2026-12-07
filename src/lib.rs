@@ -26,6 +26,7 @@ pub mod canonical;
 pub mod crawler;
 pub mod dedup;
 pub mod exchange;
+pub mod exclude;
 pub mod federation;
 pub mod frontier;
 pub mod htmlparse;

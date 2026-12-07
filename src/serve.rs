@@ -82,6 +82,22 @@ const SUGGEST_MAX_QUERY: usize = 128;
 /// The most URLs one `POST /api/seed` takes.
 const SEED_BATCH_MAX: usize = 100;
 
+/// Seed addresses `/api/seeds` lists at most.
+const SEEDS_LIST_MAX: usize = 10_000;
+
+/// The `page` (1..=10 000) and `limit` (1..=200, default 50) of a listing.
+fn paging(params: &[(String, String)]) -> (usize, usize) {
+    let get = |k: &str| {
+        param(params, k)
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+    };
+    (
+        get("page").unwrap_or(1).min(10_000),
+        get("limit").unwrap_or(50).min(200),
+    )
+}
+
 /// HTML-escape (`&`,`<`,`>`,`"`,`'`) — Python `html.escape(quote=True)`.
 #[must_use]
 pub fn esc(s: &str) -> String {
@@ -853,6 +869,8 @@ pub struct SearchServer {
     /// The documents merged in from peers (address → peer name) and the
     /// peer stores' revision they came from.
     peers: Arc<Mutex<(String, std::collections::HashMap<String, String>)>>,
+    /// The `<db>.excluded` text last applied to the index in memory.
+    excluded_rev: Arc<Mutex<String>>,
 }
 
 /// The site name used when the operator has not set one.
@@ -889,6 +907,7 @@ impl SearchServer {
             exchange_key: None,
             peer_dir: None,
             peers: Arc::default(),
+            excluded_rev: Arc::default(),
         }
     }
 
@@ -942,6 +961,16 @@ impl SearchServer {
             replaced.set(true);
             load(p)
         })?;
+        // The admin's removals: a list that changed may have given something
+        // back, which only a fresh load from disk has again.
+        let excluded_text =
+            std::fs::read_to_string(crate::exclude::path_for(path)).unwrap_or_default();
+        let mut applied = self.excluded_rev.lock().expect("excluded mutex");
+        let excluded_changed = *applied != excluded_text;
+        if excluded_changed && !replaced.get() {
+            *current = load(std::path::Path::new(path))?;
+            replaced.set(true);
+        }
         if let Some(dir) = &self.peer_dir {
             // Peers' documents go into the same index, so a change on either
             // side means reloading ours and merging theirs again.
@@ -953,7 +982,15 @@ impl SearchServer {
                 }
                 let from = crate::exchange::merge_peers(dir, &mut current);
                 *peers = (rev, from);
+                replaced.set(true);
             }
+        }
+        if replaced.get() || excluded_changed {
+            let x = crate::exclude::Exclusions::parse(&excluded_text);
+            if !x.is_empty() {
+                current.remove_where(|d| x.excludes(&d.url, &d.host));
+            }
+            *applied = excluded_text;
         }
         Ok(())
     }
@@ -993,6 +1030,7 @@ impl SearchServer {
             exchange_key: None,
             peer_dir: None,
             peers: Arc::default(),
+            excluded_rev: Arc::default(),
         }
     }
 
@@ -1016,6 +1054,13 @@ impl SearchServer {
             }
             if s.path == "/api/crawl-now" {
                 return self.api_crawl_now();
+            }
+            let params = parse_qsl(&s.query, true);
+            match s.path.as_str() {
+                "/api/seeds/remove" => return self.api_seeds_remove(&params),
+                "/api/exclude" => return self.api_exclude(&params, true),
+                "/api/allow" => return self.api_exclude(&params, false),
+                _ => {}
             }
         }
         if method != "GET" && method != "HEAD" {
@@ -1042,6 +1087,10 @@ impl SearchServer {
             "/api/search" => self.api_search(&params),
             "/api/images" => self.api_images(&params),
             "/api/crawl" => self.api_crawl(),
+            "/api/hosts" => self.api_hosts(&params),
+            "/api/pages" => self.api_pages(&params),
+            "/api/seeds" => self.api_seeds(),
+            "/api/excluded" => self.api_excluded(),
             "/api/exchange" => self.api_exchange(&params),
             "/api/exchange/status" => self.api_exchange_status(),
             "/api/site" => self.api_site(&params),
@@ -1553,6 +1602,199 @@ impl SearchServer {
         Resp::json(
             200,
             format!("{{\"seeds\":{seeds},\"last\":{last},\"requested\":{requested}}}"),
+        )
+    }
+
+    /// `/api/hosts?q=&sort=pages|host&page=&limit=`: the sites in the index,
+    /// each with its page count and when it was last fetched; `q` keeps hosts
+    /// containing it. Most pages first (then by name), or by name.
+    fn api_hosts(&self, params: &[(String, String)]) -> Resp {
+        let q = param(params, "q").unwrap_or("").trim().to_ascii_lowercase();
+        let (page, limit) = paging(params);
+        let mut rows: Vec<(String, usize, f64)> = {
+            let ix = self.index.lock().expect("index mutex");
+            let mut by: std::collections::HashMap<&str, (usize, f64)> =
+                std::collections::HashMap::new();
+            for d in ix.all_docs() {
+                let e = by.entry(d.host.as_str()).or_insert((0, 0.0));
+                e.0 += 1;
+                e.1 = e.1.max(d.fetched_at);
+            }
+            by.into_iter()
+                .filter(|(h, _)| q.is_empty() || h.to_ascii_lowercase().contains(&q))
+                .map(|(h, (n, t))| (h.to_string(), n, t))
+                .collect()
+        };
+        if param(params, "sort") == Some("host") {
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+        } else {
+            rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        }
+        let total = rows.len();
+        let out: Vec<String> = rows
+            .into_iter()
+            .skip((page - 1) * limit)
+            .take(limit)
+            .map(|(h, n, t)| {
+                format!(
+                    "{{\"host\":{},\"pages\":{n},\"last_fetched\":{}}}",
+                    jq(&h),
+                    t.floor()
+                )
+            })
+            .collect();
+        Resp::json(
+            200,
+            format!(
+                "{{\"total\":{total},\"page\":{page},\"limit\":{limit},\"hosts\":[{}]}}",
+                out.join(",")
+            ),
+        )
+    }
+
+    /// `/api/pages?host=&q=&page=&limit=`: the pages in the index, by address;
+    /// `host` keeps one site's (exactly that host), `q` those whose address or
+    /// title contains it.
+    fn api_pages(&self, params: &[(String, String)]) -> Resp {
+        let host = param(params, "host")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let q = param(params, "q").unwrap_or("").trim().to_lowercase();
+        let (page, limit) = paging(params);
+        let mut rows: Vec<(String, String, f64, i64)> = {
+            let ix = self.index.lock().expect("index mutex");
+            ix.all_docs()
+                .filter(|d| host.is_empty() || d.host.eq_ignore_ascii_case(&host))
+                .filter(|d| {
+                    q.is_empty()
+                        || d.url.to_lowercase().contains(&q)
+                        || d.title.to_lowercase().contains(&q)
+                })
+                .map(|d| (d.url.clone(), d.title.clone(), d.fetched_at, d.http_status))
+                .collect()
+        };
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        let total = rows.len();
+        let out: Vec<String> = rows
+            .into_iter()
+            .skip((page - 1) * limit)
+            .take(limit)
+            .map(|(u, t, f, st)| {
+                format!(
+                    "{{\"url\":{},\"title\":{},\"fetched_at\":{},\"status\":{st}}}",
+                    jq(&u),
+                    jq(&t),
+                    f.floor()
+                )
+            })
+            .collect();
+        Resp::json(
+            200,
+            format!(
+                "{{\"total\":{total},\"page\":{page},\"limit\":{limit},\"pages\":[{}]}}",
+                out.join(",")
+            ),
+        )
+    }
+
+    /// `/api/seeds`: the addresses in the seed file the crawl starts from.
+    fn api_seeds(&self) -> Resp {
+        let Some(path) = &self.seed_inbox else {
+            return Resp::json(404, "{\"error\":\"seeding is off\"}".to_string());
+        };
+        let seeds: Vec<String> = crate::siteinfo::read_seeds(path)
+            .iter()
+            .take(SEEDS_LIST_MAX)
+            .map(|u| jq(u))
+            .collect();
+        Resp::json(200, format!("{{\"seeds\":[{}]}}", seeds.join(",")))
+    }
+
+    /// `POST /api/seeds/remove?url=…` (repeatable): take addresses out of the
+    /// seed file. What the crawl already fetched stays in the index.
+    fn api_seeds_remove(&self, params: &[(String, String)]) -> Resp {
+        let Some(path) = &self.seed_inbox else {
+            return Resp::json(404, "{\"error\":\"seeding is off\"}".to_string());
+        };
+        let gone: std::collections::HashSet<String> = params
+            .iter()
+            .filter(|(k, _)| k == "url")
+            .take(SEED_BATCH_MAX)
+            .map(|(_, v)| {
+                crate::canonical::canonicalize(v.trim(), None)
+                    .unwrap_or_else(|| v.trim().to_string())
+            })
+            .collect();
+        match crate::siteinfo::remove_seeds(path, |u| gone.contains(u)) {
+            Ok(n) => Resp::json(200, format!("{{\"removed\":{n}}}")),
+            Err(_) => Resp::json(
+                500,
+                "{\"error\":\"cannot write the seed file\"}".to_string(),
+            ),
+        }
+    }
+
+    /// `/api/excluded`: what the admin took out of the index.
+    fn api_excluded(&self) -> Resp {
+        let Some((path, _)) = &self.source else {
+            return Resp::json(404, "{\"error\":\"no index on disk\"}".to_string());
+        };
+        let x = crate::exclude::Exclusions::load(path);
+        let list = |v: &std::collections::BTreeSet<String>| {
+            v.iter().map(|u| jq(u)).collect::<Vec<_>>().join(",")
+        };
+        Resp::json(
+            200,
+            format!(
+                "{{\"hosts\":[{}],\"urls\":[{}]}}",
+                list(&x.hosts),
+                list(&x.urls)
+            ),
+        )
+    }
+
+    /// `POST /api/exclude?host=|url=` takes a site (and its subdomains) or a
+    /// page out of the index: out of every answer at once, out of the stored
+    /// index at the next crawl, and never crawled again. A host also leaves the
+    /// seed file. `POST /api/allow` with the same parameter gives it back to
+    /// the crawl.
+    fn api_exclude(&self, params: &[(String, String)], exclude: bool) -> Resp {
+        let Some((db, _)) = &self.source else {
+            return Resp::json(404, "{\"error\":\"no index on disk\"}".to_string());
+        };
+        let (kind, value) = match (param(params, "host"), param(params, "url")) {
+            (Some(h), None) => (crate::exclude::Kind::Host, h),
+            (None, Some(u)) => (crate::exclude::Kind::Url, u),
+            _ => return Resp::json(400, "{\"error\":\"give host or url\"}".to_string()),
+        };
+        let mut x = crate::exclude::Exclusions::load(db);
+        let changed = if exclude {
+            if !x.add(kind, value) {
+                return Resp::json(
+                    400,
+                    "{\"error\":\"not a host or an http(s) address\"}".to_string(),
+                );
+            }
+            true
+        } else {
+            x.remove(kind, value)
+        };
+        if changed && x.save(db).is_err() {
+            return Resp::json(500, "{\"error\":\"cannot write the list\"}".to_string());
+        }
+        let mut seeds_removed = 0;
+        if exclude {
+            if let Some(seeds) = &self.seed_inbox {
+                seeds_removed = crate::siteinfo::remove_seeds(seeds, |u| {
+                    x.excludes(u, &crate::canonical::host_of(u))
+                })
+                .unwrap_or(0);
+            }
+        }
+        Resp::json(
+            200,
+            format!("{{\"changed\":{changed},\"seeds_removed\":{seeds_removed}}}"),
         )
     }
 
@@ -2979,6 +3221,132 @@ href='/search?q=rust&amp;format=atom'>"
         assert!(!atom.contains("&#x27;"));
         assert!(atom.contains("<id>http://x.example/p?a=1&amp;b=2</id>"));
     }
+    #[test]
+    fn the_admin_lists_the_index_and_takes_sites_out() {
+        let base = std::env::temp_dir().join(format!("web-admin-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let mut ix = Index::new();
+        for (url, title, t) in [
+            (
+                "https://www.reddit.com/r/lighthouses",
+                "lighthouse photos",
+                10.0,
+            ),
+            ("https://old.reddit.com/r/boats", "lighthouse boats", 11.0),
+            ("https://reddit.com/", "front page lighthouse", 12.0),
+            ("https://keepers.example/a", "lighthouse keepers", 13.0),
+            ("https://keepers.example/b", "keepers' log", 14.0),
+        ] {
+            ix.upsert_document(
+                url,
+                DocFields {
+                    title,
+                    body: title,
+                    host: url.split('/').nth(2).unwrap_or(""),
+                    fetched_at: t,
+                    http_status: 200,
+                    ..DocFields::default()
+                },
+            );
+        }
+        let db = base.join("index");
+        crawlcore::atomicfile::write_atomic(&db, &ix.snapshot()).unwrap();
+        let seeds = base.join("seeds.txt");
+        std::fs::write(
+            &seeds,
+            "# mine\nhttps://reddit.com/\nhttps://www.reddit.com/r/x\nhttps://keepers.example/\n",
+        )
+        .unwrap();
+        let srv = SearchServer::new(Arc::new(Mutex::new(Index::new())), "")
+            .with_store_path(db.to_str().unwrap(), false)
+            .with_seed_inbox(&seeds);
+
+        // what is in it
+        let hosts = srv.route("GET", "/api/hosts").body;
+        assert!(hosts.starts_with("{\"total\":4,\"page\":1,\"limit\":50,\"hosts\":[{\"host\":\"keepers.example\",\"pages\":2,\"last_fetched\":14}"), "{hosts}");
+        let by_name = srv
+            .route("GET", "/api/hosts?sort=host&q=REDDIT&limit=1&page=2")
+            .body;
+        assert_eq!(by_name, "{\"total\":3,\"page\":2,\"limit\":1,\"hosts\":[{\"host\":\"reddit.com\",\"pages\":1,\"last_fetched\":12}]}");
+        let pages = srv
+            .route("GET", "/api/pages?host=keepers.example&q=LOG")
+            .body;
+        assert_eq!(pages, "{\"total\":1,\"page\":1,\"limit\":50,\"pages\":[{\"url\":\"https://keepers.example/b\",\"title\":\"keepers' log\",\"fetched_at\":14,\"status\":200}]}");
+        assert!(srv
+            .route("GET", "/api/pages")
+            .body
+            .starts_with("{\"total\":5,"));
+        assert_eq!(srv.route("GET", "/api/seeds").body,
+            "{\"seeds\":[\"https://reddit.com/\",\"https://www.reddit.com/r/x\",\"https://keepers.example/\"]}");
+
+        // a seed out, comments kept
+        assert_eq!(
+            srv.route("POST", "/api/seeds/remove?url=https://keepers.example/")
+                .body,
+            "{\"removed\":1}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&seeds).unwrap(),
+            "# mine\nhttps://reddit.com/\nhttps://www.reddit.com/r/x\n"
+        );
+
+        // the site out: from every answer at once, its subdomains too, and its seeds
+        let r = srv.route("POST", "/api/exclude?host=Reddit.com");
+        assert_eq!(r.body, "{\"changed\":true,\"seeds_removed\":2}");
+        assert_eq!(std::fs::read_to_string(&seeds).unwrap(), "# mine\n");
+        assert!(srv
+            .route("GET", "/api/hosts")
+            .body
+            .starts_with("{\"total\":1,"));
+        let found = srv.route("GET", "/api/search?q=lighthouse").body;
+        assert!(
+            found.contains("keepers.example") && !found.contains("reddit"),
+            "{found}"
+        );
+        assert_eq!(
+            srv.route("GET", "/api/excluded").body,
+            "{\"hosts\":[\"reddit.com\"],\"urls\":[]}"
+        );
+        // one page out
+        assert_eq!(
+            srv.route("POST", "/api/exclude?url=https://keepers.example/b")
+                .body,
+            "{\"changed\":true,\"seeds_removed\":0}"
+        );
+        assert!(srv
+            .route("GET", "/api/pages")
+            .body
+            .starts_with("{\"total\":1,"));
+        // bad requests
+        assert_eq!(srv.route("POST", "/api/exclude?host=a&url=b").status, 400);
+        assert_eq!(
+            srv.route("POST", "/api/exclude?url=javascript:alert(1)")
+                .status,
+            400
+        );
+        // given back: the index on disk was never touched by serve
+        assert_eq!(
+            srv.route("POST", "/api/allow?host=reddit.com").body,
+            "{\"changed\":true,\"seeds_removed\":0}"
+        );
+        assert_eq!(
+            srv.route("POST", "/api/allow?host=reddit.com").body,
+            "{\"changed\":false,\"seeds_removed\":0}"
+        );
+        assert!(srv
+            .route("GET", "/api/hosts")
+            .body
+            .starts_with("{\"total\":4,"));
+        assert!(
+            srv.route("GET", "/api/pages")
+                .body
+                .starts_with("{\"total\":4,"),
+            "the page excluded by address stays out"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn two_installs_exchange_their_indexes() {
         use crate::exchange;
