@@ -19,6 +19,15 @@ index one level down. Up to 1000 pages a host, same host only, are queued at
 depth 1, so a site is covered without waiting for links to reach its pages.
 `--no-sitemaps` turns it off.
 
+## Recrawls
+
+`crawl --recrawl` refetches the pages that are due. Each page has its own
+interval, from how long it had gone unchanged when it was last fetched (its
+`Last-Modified`): half that age, between a quarter of `--recrawl-interval`
+and four times it. With the 7-day default, a page that changed the day before
+is back in under two days, and one untouched for years waits four weeks.
+Pages that send no `Last-Modified` keep the interval as it is.
+
 ## HTTPS
 
 The standard library has no TLS, and a TLS crate would end the zero-dependency

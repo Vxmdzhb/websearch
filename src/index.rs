@@ -667,24 +667,30 @@ impl Index {
         }
     }
 
-    /// Documents whose `fetched_at + interval` has passed → `[(url, host), …]`,
-    /// ordered by `fetched_at` (ties by rowid). Only rows with `fetched_at > 0`.
+    /// Documents due for a recrawl → `[(url, host), …]`, the most overdue
+    /// first (ties by rowid). Only rows with `fetched_at > 0`.
+    ///
+    /// Each page gets its own interval from how long it had gone unchanged
+    /// when it was fetched (its `Last-Modified`): half that age, kept between
+    /// a quarter of `interval` and four times it. A page that changed the day
+    /// before is back within days; one untouched for years waits weeks. Pages
+    /// without a usable `Last-Modified` keep `interval`.
     #[must_use]
     pub fn due_for_recrawl(&self, interval: f64, now: f64) -> Vec<(String, String)> {
-        let cutoff = now - interval;
-        let mut due: Vec<&Document> = self
+        let mut due: Vec<(f64, &Document)> = self
             .docs
             .values()
-            .filter(|d| d.fetched_at > 0.0 && d.fetched_at <= cutoff)
+            .filter(|d| d.fetched_at > 0.0)
+            .map(|d| (d.fetched_at + recrawl_interval(interval, d), d))
+            .filter(|(at, _)| *at <= now)
             .collect();
         due.sort_by(|a, b| {
-            a.fetched_at
-                .partial_cmp(&b.fetched_at)
+            a.0.partial_cmp(&b.0)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.id.cmp(&b.id))
+                .then(a.1.id.cmp(&b.1.id))
         });
         due.into_iter()
-            .map(|d| (d.url.clone(), d.host.clone()))
+            .map(|(_, d)| (d.url.clone(), d.host.clone()))
             .collect()
     }
 
@@ -1782,8 +1788,113 @@ fn media_search_indices<T>(
     scored.into_iter().take(limit).map(|(_, i)| i).collect()
 }
 
+/// A page's own recrawl interval (see [`Index::due_for_recrawl`]).
+fn recrawl_interval(interval: f64, d: &Document) -> f64 {
+    match http_date(&d.last_modified) {
+        Some(lm) if lm <= d.fetched_at => {
+            ((d.fetched_at - lm) / 2.0).clamp(interval / 4.0, interval * 4.0)
+        }
+        _ => interval,
+    }
+}
+
+/// Epoch seconds of an IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`), the one
+/// date form RFC 9110 lets a server send; anything else is `None`.
+#[must_use]
+pub fn http_date(s: &str) -> Option<f64> {
+    let p: Vec<&str> = s.split_whitespace().collect();
+    if p.len() != 6 || p[5] != "GMT" || !p[0].ends_with(',') {
+        return None;
+    }
+    let day: i64 = p[1].parse().ok()?;
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|m| *m == p[2])? as i64
+        + 1;
+    let year: i64 = p[3].parse().ok()?;
+    let t: Vec<i64> = p[4]
+        .split(':')
+        .map(|x| x.parse().ok())
+        .collect::<Option<_>>()?;
+    if t.len() != 3
+        || !(1..=31).contains(&day)
+        || !(1970..=9999).contains(&year)
+        || t[0] > 23
+        || t[1] > 59
+        || t[2] > 60
+    {
+        return None;
+    }
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some((days * 86_400 + t[0] * 3600 + t[1] * 60 + t[2]) as f64)
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_page_is_recrawled_by_how_long_it_had_gone_unchanged() {
+        assert_eq!(
+            http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777.0)
+        );
+        assert_eq!(http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0.0));
+        for bad in [
+            "",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+            "Sun, 06 Foo 1994 08:49:37 GMT",
+        ] {
+            assert_eq!(http_date(bad), None, "{bad}");
+        }
+        let day = 86_400.0;
+        let mut ix = Index::new();
+        for (url, lm) in [
+            ("http://a.example/news", "Wed, 31 Dec 1969 00:00:00 GMT"), // unparsable year → interval
+            ("http://a.example/fresh", "Sat, 31 Jan 1970 00:00:00 GMT"), // changed the day before
+            ("http://a.example/old", "Thu, 01 Jan 1970 00:00:00 GMT"),  // a month unchanged
+            ("http://a.example/plain", ""),
+        ] {
+            ix.upsert_document(
+                url,
+                DocFields {
+                    title: "t",
+                    body: url,
+                    fetched_at: 31.0 * day,
+                    last_modified: lm,
+                    ..DocFields::default()
+                },
+            );
+        }
+        // interval 7 days: fresh waits 1.75 days, old 15.5 days, the rest 7.
+        let at = |n: f64| -> Vec<String> {
+            ix.due_for_recrawl(7.0 * day, 31.0 * day + n * day)
+                .into_iter()
+                .map(|(u, _)| u)
+                .collect()
+        };
+        assert_eq!(at(1.0), Vec::<String>::new());
+        assert_eq!(at(2.0), ["http://a.example/fresh"]);
+        assert_eq!(
+            at(7.0),
+            [
+                "http://a.example/fresh",
+                "http://a.example/news",
+                "http://a.example/plain"
+            ]
+        );
+        assert_eq!(at(16.0).len(), 4);
+        assert_eq!(at(16.0)[3], "http://a.example/old");
+    }
     use super::*;
 
     fn fields(fetched_at: f64) -> DocFields<'static> {
