@@ -11,6 +11,14 @@ Part of the [astrx suite](https://github.com/Vxmdzhb/astrx-suite): one of its en
 
 Features: `rand`, `net`. The default build uses the standard library only; `net` (and `rand`) add the suite's two vetted dependencies, tokio and getrandom. CI asserts the default build stays first-party.
 
+## Sitemaps
+
+Before each crawl, the crawler reads the seeds' sitemaps: the `Sitemap:`
+lines of each seed host's robots.txt, or `/sitemap.xml`, opening a sitemap
+index one level down. Up to 1000 pages a host, same host only, are queued at
+depth 1, so a site is covered without waiting for links to reach its pages.
+`--no-sitemaps` turns it off.
+
 ## HTTPS
 
 The standard library has no TLS, and a TLS crate would end the zero-dependency

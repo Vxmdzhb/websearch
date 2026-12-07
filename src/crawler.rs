@@ -416,6 +416,63 @@ mod net_impl {
             added
         }
 
+        /// Queue the pages the seeds' sitemaps list: for each seed's host, the
+        /// sitemaps its robots.txt names (or `/sitemap.xml`), a sitemap index
+        /// opened one level down, at most `per_host` pages a host, same host
+        /// only, at depth 1. Known and excluded pages are skipped by the
+        /// frontier. Returns how many were queued.
+        pub async fn discover_sitemaps(&mut self, seeds: &[&str], per_host: usize) -> usize {
+            let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut added = 0;
+            for s in seeds {
+                let Some(u) = canonicalize(s, None) else {
+                    continue;
+                };
+                let (auth, scheme) = (authority_of(&u), scheme_of(&u));
+                if !self.cfg.scheme_allowed(&u) || !done.insert(auth.clone()) {
+                    continue;
+                }
+                let robots = fetch_text(
+                    &self.cfg,
+                    &mut self.fetcher,
+                    &format!("{scheme}://{auth}/robots.txt"),
+                )
+                .await;
+                let mut queue = crate::sitemap::in_robots(&robots.unwrap_or_default());
+                if queue.is_empty() {
+                    queue.push(format!("{scheme}://{auth}/sitemap.xml"));
+                }
+                let (mut opened, mut here) = (0, 0);
+                while let Some(sm) = queue.pop() {
+                    if opened >= 5 || here >= per_host {
+                        break;
+                    }
+                    opened += 1;
+                    let Some(xml) = fetch_text(&self.cfg, &mut self.fetcher, &sm).await else {
+                        continue;
+                    };
+                    let (pages, more) = crate::sitemap::locs(&xml);
+                    queue.extend(more.into_iter().filter(|m| authority_of(m) == auth).take(5));
+                    for p in pages {
+                        if here >= per_host {
+                            break;
+                        }
+                        let Some(c) = canonicalize(&p, None) else {
+                            continue;
+                        };
+                        if authority_of(&c) == auth
+                            && self.cfg.scheme_allowed(&c)
+                            && self.core.fr.add(&c, &auth, 1)
+                        {
+                            added += 1;
+                            here += 1;
+                        }
+                    }
+                }
+            }
+            added
+        }
+
         /// Re-queue every indexed URL that is due for a recrawl; returns how many.
         ///
         /// "Due" means `fetched_at + interval <= now` ([`Index::due_for_recrawl`]).
@@ -971,6 +1028,32 @@ mod net_impl {
     /// fetch gate is scheme + scope only (NOT robots, which would recurse); the
     /// internal-IP denylist is enforced by the fetch itself. Mirrors the Python
     /// `Crawler._robots_for` fetch half.
+    /// A small text resource (robots.txt, a sitemap) through the same
+    /// SSRF-checked connector, or None unless it answered 200.
+    async fn fetch_text(
+        cfg: &CrawlConfig,
+        fetcher: &mut Option<Fetcher>,
+        url: &str,
+    ) -> Option<String> {
+        let opts = FetchOpts {
+            user_agent: cfg.user_agent.clone(),
+            timeout: cfg.timeout,
+            max_bytes: 10 << 20,
+            max_redirects: 3,
+            block_internal: cfg.block_internal_ips,
+            allow_hosts: cfg.allow_hosts.clone(),
+            ..FetchOpts::default()
+        };
+        let schemes = cfg.allowed_schemes.clone();
+        let scope = cfg.scope_hosts.clone();
+        let allow = move |u: &str| -> bool {
+            schemes.contains(&scheme_of(u)) && in_scope(u, scope.as_deref())
+        };
+        let res = route_fetch(fetcher, url, &opts, Some(&allow)).await;
+        (res.error.is_none() && res.status == 200)
+            .then(|| decode_body(&res.body, res.charset.as_deref()))
+    }
+
     async fn fetch_robots(
         cfg: &CrawlConfig,
         fetcher: &mut Option<Fetcher>,

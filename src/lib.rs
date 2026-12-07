@@ -48,6 +48,7 @@ pub mod quality;
 pub mod segindex;
 pub mod serve;
 pub mod siteinfo;
+pub mod sitemap;
 pub mod ssrf;
 pub mod structured;
 pub mod suggest;

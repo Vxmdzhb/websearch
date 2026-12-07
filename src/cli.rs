@@ -154,6 +154,8 @@ struct CrawlArgs {
     /// loading `--db` into the crawler first (see [`run_crawl`]) — without an
     /// existing index there is nothing to be due. Python `--recrawl`.
     recrawl: bool,
+    /// Skip queuing the seeds' sitemap pages.
+    no_sitemaps: bool,
     /// Recrawl age threshold in seconds. Python `--recrawl-interval`, 7 days.
     recrawl_interval: f64,
     shard_id: Option<String>,
@@ -398,6 +400,7 @@ fn parse_crawl(toks: &[String]) -> Result<CrawlArgs, CliError> {
         keep_alive: false,
         index_pdf: false,
         recrawl: false,
+        no_sitemaps: false,
         recrawl_interval: 7.0 * 86_400.0,
         shard_id: None,
         shards: None,
@@ -474,6 +477,7 @@ fn parse_crawl(toks: &[String]) -> Result<CrawlArgs, CliError> {
             "--keep-alive" => a.keep_alive = true,
             "--index-pdf" => a.index_pdf = true,
             "--recrawl" => a.recrawl = true,
+            "--no-sitemaps" => a.no_sitemaps = true,
             "--recrawl-interval" => {
                 i += 1;
                 a.recrawl_interval =
@@ -1195,6 +1199,15 @@ async fn run_crawl(a: CrawlArgs) -> ExitCode {
     } else {
         crawler.add_seeds(&seed_refs)
     };
+    // Pages the seeds' sitemaps list, unless --no-sitemaps.
+    let from_sitemaps = if a.no_sitemaps || seeds.is_empty() {
+        0
+    } else {
+        crawler.discover_sitemaps(&seed_refs, 1000).await
+    };
+    if from_sitemaps > 0 {
+        println!("queued {from_sitemaps} URL(s) from sitemaps");
+    }
     let requeued = if a.recrawl {
         crawler.enqueue_recrawls(None, epoch_secs())
     } else {
