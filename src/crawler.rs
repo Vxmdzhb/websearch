@@ -39,6 +39,11 @@ use crate::ssrf::ip_is_internal;
 use std::collections::HashSet;
 use std::time::Duration;
 
+/// A seed's sitemaps are read only while its host has fewer pages indexed.
+pub const SITEMAP_KNOWN_PAGES: usize = 50;
+/// At most this many hosts' sitemaps are read in one run.
+pub const SITEMAP_HOSTS_PER_RUN: usize = 20;
+
 /// HTML-ish content types (parsed with the HTML extractor). The EMPTY string is
 /// a member — a response with no usable `Content-Type` is treated as HTML —
 /// exactly as in the Python `crawler.HTML_TYPES`.
@@ -419,19 +424,38 @@ mod net_impl {
         /// Queue the pages the seeds' sitemaps list: for each seed's host, the
         /// sitemaps its robots.txt names (or `/sitemap.xml`), a sitemap index
         /// opened one level down, at most `per_host` pages a host, same host
-        /// only, at depth 1. Known and excluded pages are skipped by the
-        /// frontier. Returns how many were queued.
+        /// only, at depth 1. Returns how many were queued.
+        ///
+        /// It is for sites the index barely knows: only seeds whose host has
+        /// fewer than [`crate::crawler::SITEMAP_KNOWN_PAGES`] pages indexed, the emptiest
+        /// first, at most [`crate::crawler::SITEMAP_HOSTS_PER_RUN`] of them a run, and only
+        /// pages not indexed yet. A site already crawled is kept up to date by
+        /// its links and the recrawls; reading every seed's sitemaps each run
+        /// spent the run's whole budget refetching pages already indexed, and
+        /// fetched them one host after another before the crawl could start.
         pub async fn discover_sitemaps(&mut self, seeds: &[&str], per_host: usize) -> usize {
             let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let mut added = 0;
-            for s in seeds {
-                let Some(u) = canonicalize(s, None) else {
-                    continue;
-                };
-                let (auth, scheme) = (authority_of(&u), scheme_of(&u));
-                if !self.cfg.scheme_allowed(&u) || !done.insert(auth.clone()) {
-                    continue;
+            let mut todo: Vec<(usize, String, String, String)> = Vec::new();
+            {
+                let counts = self.core.ix.pages_per_host();
+                for s in seeds {
+                    let Some(u) = canonicalize(s, None) else {
+                        continue;
+                    };
+                    let auth = authority_of(&u);
+                    let known = counts.get(host_of(&u).as_str()).copied().unwrap_or(0);
+                    if self.cfg.scheme_allowed(&u)
+                        && known < crate::crawler::SITEMAP_KNOWN_PAGES
+                        && done.insert(auth.clone())
+                    {
+                        todo.push((known, auth, scheme_of(&u), u));
+                    }
                 }
+            }
+            todo.sort_by_key(|t| t.0);
+            todo.truncate(crate::crawler::SITEMAP_HOSTS_PER_RUN);
+            let mut added = 0;
+            for (_, auth, scheme, _) in todo {
                 let robots = fetch_text(
                     &self.cfg,
                     &mut self.fetcher,
@@ -462,6 +486,7 @@ mod net_impl {
                         };
                         if authority_of(&c) == auth
                             && self.cfg.scheme_allowed(&c)
+                            && !self.core.ix.has_url(&c)
                             && self.core.fr.add(&c, &auth, 1)
                         {
                             added += 1;

@@ -237,3 +237,84 @@ async fn crawl_is_ssrf_gated() {
         "the loopback seed must error out, stats={stats:?}"
     );
 }
+
+/// A site whose /sitemap.xml lists /a, /b and /c; counts the requests.
+fn serve_sitemap_site(
+    listener: TcpListener,
+    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> tokio::task::JoinHandle<()> {
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let path = read_req_path(&mut sock).await;
+            let (status, body) = if path == "/sitemap.xml" {
+                (
+                    "200 OK",
+                    format!(
+                        "<urlset><url><loc>http://127.0.0.1:{port}/a</loc></url>\
+                         <url><loc>http://127.0.0.1:{port}/b</loc></url>\
+                         <url><loc>http://127.0.0.1:{port}/c</loc></url></urlset>"
+                    ),
+                )
+            } else {
+                ("404 Not Found", "nope".to_string())
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    })
+}
+
+#[tokio::test]
+async fn sitemaps_are_read_for_new_sites_and_queue_only_new_pages() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use websearch::index::DocFields;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server = serve_sitemap_site(listener, hits.clone());
+    let seed = format!("http://127.0.0.1:{port}/");
+    let url = |p: &str| format!("http://127.0.0.1:{port}{p}");
+    let doc = |cr: &mut Crawler, u: &str| {
+        cr.index_mut().upsert_document(
+            u,
+            DocFields {
+                title: "t",
+                body: "b",
+                // as the crawler stores it: host_of, no port
+                host: "127.0.0.1",
+                fetched_at: 1.0,
+                ..DocFields::default()
+            },
+        );
+    };
+
+    // A new site: all three pages are queued.
+    let mut cr = Crawler::new(crawl_config(port, true));
+    assert_eq!(cr.discover_sitemaps(&[&seed], 1000).await, 3);
+
+    // /a is indexed already: only /b and /c.
+    let mut cr = Crawler::new(crawl_config(port, true));
+    doc(&mut cr, &url("/a"));
+    assert_eq!(cr.discover_sitemaps(&[&seed], 1000).await, 2);
+    assert!(!cr.frontier().seen(&url("/a")));
+
+    // A site the index knows well: its sitemaps aren't even fetched.
+    let mut cr = Crawler::new(crawl_config(port, true));
+    for i in 0..websearch::crawler::SITEMAP_KNOWN_PAGES {
+        doc(&mut cr, &url(&format!("/p{i}")));
+    }
+    let before = hits.load(Ordering::SeqCst);
+    assert_eq!(cr.discover_sitemaps(&[&seed], 1000).await, 0);
+    assert_eq!(hits.load(Ordering::SeqCst), before);
+    server.abort();
+}

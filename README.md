@@ -19,6 +19,11 @@ index one level down. Up to 1000 pages a host, same host only, are queued at
 depth 1, so a site is covered without waiting for links to reach its pages.
 `--no-sitemaps` turns it off.
 
+It is for sites the index barely knows: only seeds whose host has fewer than
+50 pages indexed, the emptiest first, at most 20 hosts a run, and only pages
+not indexed yet. A site already crawled is kept up to date by its links and
+the recrawls.
+
 ## Recrawls
 
 `crawl --recrawl` refetches the pages that are due. Each page has its own

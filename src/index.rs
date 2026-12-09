@@ -628,6 +628,22 @@ impl Index {
             .map(|d| d.url.clone())
     }
 
+    /// Whether `url` is in the index.
+    #[must_use]
+    pub fn has_url(&self, url: &str) -> bool {
+        self.url_to_id.contains_key(url)
+    }
+
+    /// How many pages each host has in the index.
+    #[must_use]
+    pub fn pages_per_host(&self) -> HashMap<&str, usize> {
+        let mut out: HashMap<&str, usize> = HashMap::new();
+        for d in self.docs.values() {
+            *out.entry(d.host.as_str()).or_default() += 1;
+        }
+        out
+    }
+
     /// The `(etag, last_modified)` validators for `url`, or `("", "")`.
     #[must_use]
     pub fn get_validators(&self, url: &str) -> (String, String) {
