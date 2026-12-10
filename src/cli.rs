@@ -1427,7 +1427,10 @@ async fn run_serve(a: ServeArgs) -> ExitCode {
     // index snapshot and that format stores documents only, so `/about` here
     // omits the Frontier table (see the module docs).
     let mut server = SearchServer::new(Arc::new(Mutex::new(index)), base.as_str())
-        .with_store_path(a.db.clone(), a.store == StoreKind::Segments);
+        .with_store_path(a.db.clone(), a.store == StoreKind::Segments)
+        // A running crawl publishes every few hundred pages: take a newer
+        // index at most every 15 minutes (see `with_reload_every`).
+        .with_reload_every(std::time::Duration::from_secs(900));
     if let Some(name) = a.site_name.as_deref() {
         server = server.with_site_name(name);
     }

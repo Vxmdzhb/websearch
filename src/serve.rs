@@ -871,6 +871,10 @@ pub struct SearchServer {
     peers: Arc<Mutex<(String, std::collections::HashMap<String, String>)>>,
     /// The `<db>.excluded` text last applied to the index in memory.
     excluded_rev: Arc<Mutex<String>>,
+    /// The least time between two loads of a newer index from disk, and when
+    /// the last one was. See [`Self::with_reload_every`].
+    reload_every: std::time::Duration,
+    last_reload: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
 /// The site name used when the operator has not set one.
@@ -908,6 +912,8 @@ impl SearchServer {
             peer_dir: None,
             peers: Arc::default(),
             excluded_rev: Arc::default(),
+            reload_every: std::time::Duration::ZERO,
+            last_reload: Arc::default(),
         }
     }
 
@@ -942,6 +948,19 @@ impl SearchServer {
         self
     }
 
+    /// Load a newer index from disk at most once per `every`.
+    ///
+    /// A crawl publishes a new generation every few hundred pages, and each
+    /// load reads the whole index again and holds it beside the old one until
+    /// it is swapped in, with every search waiting. On a small server that is
+    /// minutes of a stalled engine and twice its memory, many times an hour.
+    /// The admin's removals still apply at once.
+    #[must_use]
+    pub fn with_reload_every(mut self, every: std::time::Duration) -> Self {
+        self.reload_every = every;
+        self
+    }
+
     fn refresh(&self) -> std::io::Result<()> {
         let Some((path, segmented)) = &self.source else {
             return Ok(());
@@ -957,10 +976,20 @@ impl SearchServer {
         };
         let mut current = self.index.lock().expect("index mutex");
         let replaced = std::cell::Cell::new(false);
-        self.publication.refresh(path, &mut *current, |p| {
-            replaced.set(true);
-            load(p)
-        })?;
+        let due = self
+            .last_reload
+            .lock()
+            .expect("reload mutex")
+            .is_none_or(|t| t.elapsed() >= self.reload_every);
+        if due {
+            self.publication.refresh(path, &mut *current, |p| {
+                replaced.set(true);
+                load(p)
+            })?;
+            if replaced.get() {
+                *self.last_reload.lock().expect("reload mutex") = Some(std::time::Instant::now());
+            }
+        }
         // The admin's removals: a list that changed may have given something
         // back, which only a fresh load from disk has again.
         let excluded_text =
@@ -1031,6 +1060,8 @@ impl SearchServer {
             peer_dir: None,
             peers: Arc::default(),
             excluded_rev: Arc::default(),
+            reload_every: std::time::Duration::ZERO,
+            last_reload: Arc::default(),
         }
     }
 
@@ -2391,6 +2422,48 @@ mod tests {
             none,
             "{\"query\":\"\",\"page\":1,\"limit\":30,\"has_more\":false,\"results\":[]}"
         );
+    }
+
+    #[test]
+    fn a_newer_index_is_taken_at_most_once_per_reload_interval() {
+        let dir = std::env::temp_dir().join(format!("ws-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("index");
+        let publish = |n: usize| {
+            let mut ix = Index::new();
+            for i in 0..n {
+                ix.upsert_document(
+                    &format!("https://a.example/{i}"),
+                    crate::index::DocFields {
+                        title: "t",
+                        body: "b",
+                        host: "a.example",
+                        fetched_at: 1.0,
+                        ..crate::index::DocFields::default()
+                    },
+                );
+            }
+            crawlcore::atomicfile::write_atomic(&db, &ix.snapshot()).unwrap();
+        };
+        let total = |srv: &SearchServer| {
+            let body = srv.route("GET", "/api/pages").body;
+            body.split(',').next().unwrap_or("").to_string()
+        };
+        publish(1);
+        let slow = SearchServer::new(Arc::new(Mutex::new(Index::new())), "")
+            .with_store_path(db.to_str().unwrap(), false)
+            .with_reload_every(std::time::Duration::from_secs(3600));
+        let eager = SearchServer::new(Arc::new(Mutex::new(Index::new())), "")
+            .with_store_path(db.to_str().unwrap(), false);
+        assert_eq!(total(&slow), "{\"total\":1");
+        assert_eq!(total(&eager), "{\"total\":1");
+        // a crawl publishes again: the throttled server keeps what it has
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        publish(2);
+        assert_eq!(total(&slow), "{\"total\":1");
+        assert_eq!(total(&eager), "{\"total\":2");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
