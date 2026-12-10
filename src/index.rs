@@ -254,44 +254,88 @@ pub struct VideoResult {
 /// from — while `tf` and the field length are the only things `bm25` ever asks of
 /// it, and the map collapses repeats.
 pub(crate) struct DocDerived {
-    pub(crate) title_tf: HashMap<String, u32>,
-    pub(crate) desc_tf: HashMap<String, u32>,
-    pub(crate) body_tf: HashMap<String, u32>,
+    /// Per field, `(term id, count)` sorted by id: each word of the corpus is
+    /// stored once, in [`Derived::ids`], and a document holds 8 bytes a term.
+    /// (A map of strings per document took ~170 kB a page, so 1.6 GB for 9400
+    /// pages, in the crawler and the search server alike.)
+    title: Box<[(u32, u32)]>,
+    desc: Box<[(u32, u32)]>,
+    body: Box<[(u32, u32)]>,
     pub(crate) title_len: usize,
     pub(crate) desc_len: usize,
     pub(crate) body_len: usize,
-    /// Distinct terms over title + description + body — the membership test for
-    /// `required` / `excluded` / `optional`, and the per-document contribution to
-    /// the suggest vocabulary.
-    pub(crate) all: HashSet<String>,
+    /// Distinct term ids over title + description + body, sorted — the
+    /// membership test for `required` / `excluded` / `optional`, and the
+    /// per-document contribution to the suggest vocabulary.
+    all: Box<[u32]>,
+}
+
+/// Which field of a document a term count is read from.
+#[derive(Clone, Copy)]
+pub(crate) enum Field {
+    Title,
+    Desc,
+    Body,
 }
 
 impl DocDerived {
-    fn of(d: &Document) -> Self {
-        let tf = |s: &str| -> (HashMap<String, u32>, usize) {
+    fn of(d: &Document, ids: &mut HashMap<String, u32>, terms: &mut Vec<String>) -> Self {
+        let mut tf = |s: &str| -> (Box<[(u32, u32)]>, usize) {
             let ws = crate::ranking::words(s);
-            let mut m: HashMap<String, u32> = HashMap::new();
+            let mut m: HashMap<u32, u32> = HashMap::new();
             for w in &ws {
-                *m.entry(w.clone()).or_insert(0) += 1;
+                let id = match ids.get(w.as_str()) {
+                    Some(&id) => id,
+                    None => {
+                        let id = u32::try_from(terms.len()).unwrap_or(u32::MAX);
+                        ids.insert(w.clone(), id);
+                        terms.push(w.clone());
+                        id
+                    }
+                };
+                *m.entry(id).or_insert(0) += 1;
             }
-            (m, ws.len())
+            let mut v: Vec<(u32, u32)> = m.into_iter().collect();
+            v.sort_unstable();
+            (v.into_boxed_slice(), ws.len())
         };
-        let (title_tf, title_len) = tf(&d.title);
-        let (desc_tf, desc_len) = tf(&d.description);
-        let (body_tf, body_len) = tf(&d.body);
-        let mut all: HashSet<String> = HashSet::new();
-        all.extend(title_tf.keys().cloned());
-        all.extend(desc_tf.keys().cloned());
-        all.extend(body_tf.keys().cloned());
+        let (title, title_len) = tf(&d.title);
+        let (desc, desc_len) = tf(&d.description);
+        let (body, body_len) = tf(&d.body);
+        let mut all: Vec<u32> = title
+            .iter()
+            .chain(desc.iter())
+            .chain(body.iter())
+            .map(|&(id, _)| id)
+            .collect();
+        all.sort_unstable();
+        all.dedup();
         DocDerived {
-            title_tf,
-            desc_tf,
-            body_tf,
+            title,
+            desc,
+            body,
             title_len,
             desc_len,
             body_len,
-            all,
+            all: all.into_boxed_slice(),
         }
+    }
+
+    /// Whether the document has term `id` anywhere (`None`: a word no document has).
+    pub(crate) fn has(&self, id: Option<u32>) -> bool {
+        id.is_some_and(|id| self.all.binary_search(&id).is_ok())
+    }
+
+    /// How often term `id` occurs in `field`.
+    pub(crate) fn count(&self, field: Field, id: Option<u32>) -> u32 {
+        let Some(id) = id else { return 0 };
+        let f = match field {
+            Field::Title => &self.title,
+            Field::Desc => &self.desc,
+            Field::Body => &self.body,
+        };
+        f.binary_search_by_key(&id, |&(t, _)| t)
+            .map_or(0, |i| f[i].1)
     }
 }
 
@@ -307,6 +351,15 @@ pub(crate) struct Derived {
     pub(crate) docs: HashMap<i64, DocDerived>,
     /// `term -> document frequency`, the `/suggest` term dictionary.
     pub(crate) vocab: BTreeMap<String, u32>,
+    /// `term -> id`, the ids the documents' term lists use.
+    ids: HashMap<String, u32>,
+}
+
+impl Derived {
+    /// The id of `term`, or `None` when no document has it.
+    pub(crate) fn id(&self, term: &str) -> Option<u32> {
+        self.ids.get(term).copied()
+    }
 }
 
 /// Which keys have been written since the last flush: the *change*, so a
@@ -431,20 +484,25 @@ impl Index {
         self.derived_rebuilds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut docs: HashMap<i64, DocDerived> = HashMap::with_capacity(self.docs.len());
-        let mut vocab: BTreeMap<String, u32> = BTreeMap::new();
+        let mut ids: HashMap<String, u32> = HashMap::new();
+        let mut terms: Vec<String> = Vec::new();
+        let mut df: Vec<u32> = Vec::new();
         for d in self.docs.values() {
-            let dd = DocDerived::of(d);
+            let dd = DocDerived::of(d, &mut ids, &mut terms);
             // The vocabulary counts each term once per DOCUMENT, which is exactly
             // the distinct-term set already computed for the match tests.
-            for t in &dd.all {
-                *vocab.entry(t.clone()).or_insert(0) += 1;
+            df.resize(terms.len(), 0);
+            for &t in dd.all.iter() {
+                df[t as usize] += 1;
             }
             docs.insert(d.id, dd);
         }
+        let vocab: BTreeMap<String, u32> = terms.into_iter().zip(df).collect();
         let built = Arc::new(Derived {
             generation: self.generation,
             docs,
             vocab,
+            ids,
         });
         *slot = Some(Arc::clone(&built));
         built

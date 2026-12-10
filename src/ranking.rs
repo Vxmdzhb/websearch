@@ -16,7 +16,7 @@
 //! field-weighted Okapi BM25 over the in-memory index — **behaviourally faithful,
 //! not bit-identical** (the stdlib has no FTS5), like the other engines' search.
 
-use crate::index::{DocDerived, Document, Index};
+use crate::index::{Derived, DocDerived, Document, Field, Index};
 use std::collections::{HashMap, HashSet};
 
 // The query language lives in [`crate::query`]; it is re-exported here because
@@ -480,25 +480,30 @@ const FILETYPE_CT: &[(&str, &str)] = &[
 struct DocTokens<'a> {
     doc: &'a Document,
     d: &'a DocDerived,
+    corpus: &'a Derived,
 }
 
 impl DocTokens<'_> {
+    fn has(&self, t: &str) -> bool {
+        self.d.has(self.corpus.id(t))
+    }
+
     fn matches(&self, q: &Query) -> bool {
         for t in &q.required {
-            if !self.d.all.contains(t) {
+            if !self.has(t) {
                 return false;
             }
         }
         for t in &q.excluded {
-            if self.d.all.contains(t) {
+            if self.has(t) {
                 return false;
             }
         }
-        if !q.optional.is_empty() && !q.optional.iter().any(|t| self.d.all.contains(t)) {
+        if !q.optional.is_empty() && !q.optional.iter().any(|t| self.has(t)) {
             return false;
         }
         for t in &q.intitle {
-            if !self.d.title_tf.contains_key(t) {
+            if self.d.count(Field::Title, self.corpus.id(t)) == 0 {
                 return false;
             }
         }
@@ -525,11 +530,6 @@ impl DocTokens<'_> {
     }
 }
 
-/// The frequency of `term` in a field, from the memoised per-field count map.
-fn tf(field: &HashMap<String, u32>, term: &str) -> f64 {
-    f64::from(field.get(term).copied().unwrap_or(0))
-}
-
 /// Field-weighted Okapi BM25 relevance (positive; larger = better) — the
 /// hand-rolled stand-in for FTS5 `-bm25()`.
 #[allow(clippy::too_many_arguments)]
@@ -547,12 +547,13 @@ fn bm25(
             continue;
         }
         let idf = (1.0 + (n as f64 - d as f64 + 0.5) / (d as f64 + 0.5)).ln();
-        for (weight, fcounts, flen, avglen) in [
-            (W_TITLE, &dt.d.title_tf, dt.d.title_len, avg.0),
-            (W_DESC, &dt.d.desc_tf, dt.d.desc_len, avg.1),
-            (W_BODY, &dt.d.body_tf, dt.d.body_len, avg.2),
+        let id = dt.corpus.id(t);
+        for (weight, field, flen, avglen) in [
+            (W_TITLE, Field::Title, dt.d.title_len, avg.0),
+            (W_DESC, Field::Desc, dt.d.desc_len, avg.1),
+            (W_BODY, Field::Body, dt.d.body_len, avg.2),
         ] {
-            let f = tf(fcounts, t);
+            let f = f64::from(dt.d.count(field, id));
             if f == 0.0 {
                 continue;
             }
@@ -673,6 +674,7 @@ pub fn search(index: &Index, raw_query: &str, opts: &SearchOpts) -> SearchRespon
                 .docs
                 .get(&doc.id)
                 .expect("derived cache covers every document"),
+            corpus: &derived,
         })
         .collect();
     let n = toks.len();
@@ -685,7 +687,7 @@ pub fn search(index: &Index, raw_query: &str, opts: &SearchOpts) -> SearchRespon
         sum_d += dt.d.desc_len as f64;
         sum_b += dt.d.body_len as f64;
         for t in &q.highlight {
-            if dt.d.all.contains(t) {
+            if dt.has(t) {
                 *df.entry(t.as_str()).or_insert(0) += 1;
             }
         }
