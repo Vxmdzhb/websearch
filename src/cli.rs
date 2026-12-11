@@ -1408,17 +1408,10 @@ impl RunStatus {
 }
 
 async fn run_serve(a: ServeArgs) -> ExitCode {
-    if !Path::new(&a.db).exists() {
+    let exists = Path::new(&a.db).exists();
+    if !exists {
         eprintln!("note: {} does not exist; serving an empty index", a.db);
     }
-    let index = match read_index_for(&a.db, a.store) {
-        Ok(ix) => ix,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return ExitCode::from(1);
-        }
-    };
-    let doc_count = index.doc_count();
     let base = a
         .base_url
         .clone()
@@ -1426,7 +1419,7 @@ async fn run_serve(a: ServeArgs) -> ExitCode {
     // `new`, not `with_frontier`: there is no frontier to pass. `--db` is an
     // index snapshot and that format stores documents only, so `/about` here
     // omits the Frontier table (see the module docs).
-    let mut server = SearchServer::new(Arc::new(Mutex::new(index)), base.as_str())
+    let mut server = SearchServer::new(Arc::new(Mutex::new(Index::new())), base.as_str())
         .with_store_path(a.db.clone(), a.store == StoreKind::Segments)
         // A running crawl publishes every few hundred pages: take a newer
         // index at most every 15 minutes (see `with_reload_every`).
@@ -1455,6 +1448,23 @@ async fn run_serve(a: ServeArgs) -> ExitCode {
     if let Some(dir) = a.peer_dir.as_deref() {
         server = server.with_peer_dir(dir);
     }
+    // Loaded once, here, through the publication reader, so the first request
+    // finds it current instead of loading it all again.
+    let doc_count = if exists {
+        match server.load_now() {
+            Ok(n) => n,
+            Err(e) => {
+                // The reader's own message, for a store of the wrong kind.
+                match read_index_for(&a.db, a.store) {
+                    Err(msg) => eprintln!("{msg}"),
+                    Ok(_) => eprintln!("error: cannot read {}: {e}", a.db),
+                }
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        0
+    };
     let server = Arc::new(server);
     let addr = format!("{}:{}", a.host, a.port);
     let listener = match TcpListener::bind(&addr).await {

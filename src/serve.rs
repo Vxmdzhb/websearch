@@ -961,6 +961,18 @@ impl SearchServer {
         self
     }
 
+    /// Load the published index now, before serving, and return how many
+    /// documents it holds. The publication is then marked as read, so the
+    /// first request doesn't load it all over again (which, on a big index,
+    /// outlasted the admin page's patience: "the engine does not answer").
+    ///
+    /// # Errors
+    /// The publication can't be read.
+    pub fn load_now(&self) -> std::io::Result<usize> {
+        self.refresh()?;
+        Ok(self.index.lock().expect("index mutex").doc_count())
+    }
+
     fn refresh(&self) -> std::io::Result<()> {
         let Some((path, segmented)) = &self.source else {
             return Ok(());
@@ -2463,6 +2475,14 @@ mod tests {
         publish(2);
         assert_eq!(total(&slow), "{\"total\":1");
         assert_eq!(total(&eager), "{\"total\":2");
+        // loaded before serving: the first request doesn't load it again
+        let started = SearchServer::new(Arc::new(Mutex::new(Index::new())), "")
+            .with_store_path(db.to_str().unwrap(), false)
+            .with_reload_every(std::time::Duration::from_secs(3600));
+        assert_eq!(started.load_now().unwrap(), 2);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        publish(3);
+        assert_eq!(total(&started), "{\"total\":2");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
