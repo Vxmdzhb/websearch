@@ -146,6 +146,26 @@ pub struct Stats {
 // the store, the crawler, or the server — the browser loads a thumbnail from its
 // ORIGINAL URL at view time — so these verticals add no fetch and no SSRF surface.
 
+/// The most page text kept per document, in bytes (cut at a character
+/// boundary): about 10,000 words, plenty to rank and quote a page by. Without
+/// it, one long page (a wiki dump, a forum thread, up to the 2 MB a fetch
+/// takes) kept as much memory as hundreds of ordinary ones, in the search
+/// server and the crawler alike.
+pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// `body` cut to [`MAX_BODY_BYTES`] at a character boundary.
+#[must_use]
+pub fn cap_body(body: &str) -> &str {
+    if body.len() <= MAX_BODY_BYTES {
+        return body;
+    }
+    let mut end = MAX_BODY_BYTES;
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    &body[..end]
+}
+
 /// Max stored `<img>` rows per document (Python `MAX_IMAGES_PER_DOC`).
 pub const MAX_IMAGES_PER_DOC: usize = 100;
 /// Max stored video rows per document (Python `MAX_VIDEOS_PER_DOC`).
@@ -388,7 +408,7 @@ pub(crate) struct DirtyLog {
     pub(crate) ranks: BTreeSet<i64>,
     /// Link edges added (`l|src|dst` records). Edges are never removed, so this
     /// never needs a tombstone.
-    pub(crate) links: BTreeSet<(String, String)>,
+    pub(crate) links: BTreeSet<(u32, u32)>,
     /// Hosts whose authority entry was *touched*, which includes being dropped:
     /// `compute_host_authority` clears the map and rebuilds it, so a host that
     /// stops being reachable must be tombstoned, not merely not-rewritten.
@@ -421,10 +441,16 @@ pub struct Index {
     url_to_id: HashMap<String, i64>,
     /// Corpus tokenisations performed, for [`Index::derived_rebuilds`].
     derived_rebuilds: std::sync::atomic::AtomicU64,
-    links: HashMap<(String, String), bool>, // (src, dst) → internal
-    host_authority: HashMap<String, f64>,   // cross-domain host PageRank (0..1)
-    images: Vec<StoredImage>,               // harvested <img> metadata rows
-    videos: Vec<StoredVideo>,               // harvested video-signal rows
+    /// `(src, dst) → internal`, as ids into [`Index::link_urls`]: a broad
+    /// crawl links the same pages from everywhere, and a pair of strings per
+    /// edge stored each address thousands of times.
+    links: HashMap<(u32, u32), bool>,
+    /// Every link end's address, stored once, and its id.
+    link_urls: Vec<std::sync::Arc<str>>,
+    link_url_ids: HashMap<std::sync::Arc<str>, u32>,
+    host_authority: HashMap<String, f64>, // cross-domain host PageRank (0..1)
+    images: Vec<StoredImage>,             // harvested <img> metadata rows
+    videos: Vec<StoredVideo>,             // harvested video-signal rows
     next_id: i64,
     /// Whether writes append to [`Index::dirty`]. Off unless someone asked for it
     /// with [`Index::track_changes`], so the blob path — which has no use for a
@@ -534,7 +560,7 @@ impl Index {
         if on {
             self.dirty.docs = self.docs.keys().copied().collect();
             self.dirty.ranks.clone_from(&self.dirty.docs);
-            self.dirty.links = self.links.keys().cloned().collect();
+            self.dirty.links = self.links.keys().copied().collect();
             self.dirty.hosts = self.host_authority.keys().cloned().collect();
             self.dirty.images = self.images.iter().map(|r| r.doc_id).collect();
             self.dirty.videos = self.videos.iter().map(|r| r.doc_id).collect();
@@ -591,7 +617,7 @@ impl Index {
             let d = self.docs.get_mut(&id).expect("indexed doc exists");
             d.title = f.title.to_string();
             d.description = f.description.to_string();
-            d.body = f.body.to_string();
+            d.body = cap_body(f.body).to_string();
             d.host = f.host.to_string();
             d.lang = f.lang.to_string();
             d.fetched_at = f.fetched_at;
@@ -618,7 +644,7 @@ impl Index {
                     url: url.to_string(),
                     title: f.title.to_string(),
                     description: f.description.to_string(),
-                    body: f.body.to_string(),
+                    body: cap_body(f.body).to_string(),
                     host: f.host.to_string(),
                     lang: f.lang.to_string(),
                     fetched_at: f.fetched_at,
@@ -664,8 +690,12 @@ impl Index {
         }
         self.images.retain(|im| !ids.contains(&im.doc_id));
         self.videos.retain(|v| !ids.contains(&v.doc_id));
+        let gone_ids: HashSet<u32> = urls
+            .iter()
+            .filter_map(|u| self.link_url_ids.get(*u).copied())
+            .collect();
         self.links
-            .retain(|(src, dst), _| !urls.contains(src.as_str()) && !urls.contains(dst.as_str()));
+            .retain(|(src, dst), _| !gone_ids.contains(src) && !gone_ids.contains(dst));
         self.invalidate_derived();
         gone.len()
     }
@@ -785,18 +815,19 @@ impl Index {
         let tracking = self.tracking;
         let dirty = &mut self.dirty;
         let links = &mut self.links;
+        let (urls, ids) = (&mut self.link_urls, &mut self.link_url_ids);
+        let src_id = intern(urls, ids, src);
         for (dst, internal) in edges {
             if budget.take(1) == 0 {
                 break;
             }
-            if let std::collections::hash_map::Entry::Vacant(slot) =
-                links.entry((src.to_string(), dst.clone()))
-            {
+            let dst_id = intern(urls, ids, dst);
+            if let std::collections::hash_map::Entry::Vacant(slot) = links.entry((src_id, dst_id)) {
                 // Only a NEW edge is a change: `INSERT OR IGNORE` semantics mean a
                 // repeat writes nothing, and flushing it would put an identical
                 // record in every segment for no reason.
                 if tracking {
-                    dirty.links.insert(slot.key().clone());
+                    dirty.links.insert(*slot.key());
                 }
                 slot.insert(*internal);
             }
@@ -807,17 +838,25 @@ impl Index {
     /// Refresh every document's `incoming` count from the internal link graph
     /// (`links.dst == docs.url AND internal`).
     pub fn recompute_incoming(&mut self) {
-        let mut counts: HashMap<&str, i64> = HashMap::new();
+        let mut counts: HashMap<u32, i64> = HashMap::new();
         for ((_, dst), internal) in &self.links {
             if *internal {
-                *counts.entry(dst.as_str()).or_insert(0) += 1;
+                *counts.entry(*dst).or_insert(0) += 1;
             }
         }
         // Snapshot to avoid borrowing docs immutably + mutably at once.
         let updates: Vec<(i64, i64)> = self
             .docs
             .values()
-            .map(|d| (d.id, *counts.get(d.url.as_str()).unwrap_or(&0)))
+            .map(|d| {
+                let c = self
+                    .link_url_ids
+                    .get(d.url.as_str())
+                    .and_then(|id| counts.get(id))
+                    .copied()
+                    .unwrap_or(0);
+                (d.id, c)
+            })
             .collect();
         for (id, c) in updates {
             self.docs.get_mut(&id).expect("doc exists").incoming = c;
@@ -829,9 +868,13 @@ impl Index {
     /// particular order. "In scope" is the crawl's own flag (the target was
     /// inside the crawl's domains), not "on the same host".
     pub fn link_edges(&self) -> impl Iterator<Item = (&str, &str, bool)> {
-        self.links
-            .iter()
-            .map(|((src, dst), internal)| (src.as_str(), dst.as_str(), *internal))
+        self.links.iter().map(|(&(src, dst), internal)| {
+            (
+                &*self.link_urls[src as usize],
+                &*self.link_urls[dst as usize],
+                *internal,
+            )
+        })
     }
 
     /// The document for `url`, if indexed.
@@ -911,15 +954,15 @@ impl Index {
             .collect();
         let mut out: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut have_edges = false;
-        let mut keys: Vec<&(String, String)> = self
+        let mut keys: Vec<(&str, &str)> = self
             .links
             .iter()
             .filter(|(_, v)| **v)
-            .map(|(k, _)| k)
+            .map(|(&(s, d), _)| (&*self.link_urls[s as usize], &*self.link_urls[d as usize]))
             .collect();
-        keys.sort();
+        keys.sort_unstable();
         for (src, dst) in keys {
-            if let (Some(&si), Some(&di)) = (idx.get(src.as_str()), idx.get(dst.as_str())) {
+            if let (Some(&si), Some(&di)) = (idx.get(src), idx.get(dst)) {
                 if si != di {
                     out[si].push(di);
                     have_edges = true;
@@ -987,8 +1030,12 @@ impl Index {
         }
         let mut adj: HashMap<String, HashMap<String, f64>> = HashMap::new();
         let mut hosts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        let mut keys: Vec<&(String, String)> = self.links.keys().collect();
-        keys.sort();
+        let mut keys: Vec<(&str, &str)> = self
+            .links
+            .keys()
+            .map(|&(s, d)| (&*self.link_urls[s as usize], &*self.link_urls[d as usize]))
+            .collect();
+        keys.sort_unstable();
         for (src, dst) in keys {
             let sh = host_of(src);
             let dh = host_of(dst);
@@ -1365,13 +1412,13 @@ impl Index {
             w.f64(d.quality);
         }
 
-        let mut links: Vec<(&(String, String), &bool)> = self.links.iter().collect();
-        links.sort_by(|a, b| a.0.cmp(b.0));
+        let mut links: Vec<(&str, &str, bool)> = self.link_edges().collect();
+        links.sort_unstable();
         w.len(links.len());
-        for ((src, dst), internal) in links {
+        for (src, dst, internal) in links {
             w.str(src);
             w.str(dst);
-            w.bool(*internal);
+            w.bool(internal);
         }
 
         let mut auth: Vec<(&String, &f64)> = self.host_authority.iter().collect();
@@ -1467,7 +1514,7 @@ impl Index {
             let src = r.str()?;
             let dst = r.str()?;
             let internal = r.bool()?;
-            ix.links.insert((src, dst), internal);
+            ix.put_stored_link(src, dst, internal);
         }
 
         let nauth = r.len()?;
@@ -1522,8 +1569,14 @@ impl Index {
     // than derive something adjacent to it.
 
     /// A single link edge's `internal` flag.
-    pub(crate) fn link_internal(&self, edge: &(String, String)) -> Option<bool> {
-        self.links.get(edge).copied()
+    pub(crate) fn link_internal(&self, edge: (u32, u32)) -> Option<(&str, &str, bool)> {
+        self.links.get(&edge).map(|&internal| {
+            (
+                &*self.link_urls[edge.0 as usize],
+                &*self.link_urls[edge.1 as usize],
+                internal,
+            )
+        })
     }
 
     /// A document by rowid.
@@ -1552,7 +1605,10 @@ impl Index {
     }
 
     /// Install a document exactly as stored, ranking signals included.
-    pub(crate) fn put_stored_doc(&mut self, d: Document) {
+    pub(crate) fn put_stored_doc(&mut self, mut d: Document) {
+        // Stored before the cap: cut here too, so an old index shrinks on load.
+        let keep = cap_body(&d.body).len();
+        d.body.truncate(keep);
         self.url_to_id.insert(d.url.clone(), d.id);
         self.next_id = self.next_id.max(d.id + 1);
         self.docs.insert(d.id, d);
@@ -1573,7 +1629,9 @@ impl Index {
 
     /// Install a link edge as stored.
     pub(crate) fn put_stored_link(&mut self, src: String, dst: String, internal: bool) {
-        self.links.insert((src, dst), internal);
+        let s = intern(&mut self.link_urls, &mut self.link_url_ids, &src);
+        let d = intern(&mut self.link_urls, &mut self.link_url_ids, &dst);
+        self.links.insert((s, d), internal);
     }
 
     /// Install a host-authority score as stored.
@@ -1912,8 +1970,75 @@ pub fn http_date(s: &str) -> Option<f64> {
     Some((days * 86_400 + t[0] * 3600 + t[1] * 60 + t[2]) as f64)
 }
 
+/// The id of `url` among the link ends, adding it if new.
+fn intern(
+    urls: &mut Vec<std::sync::Arc<str>>,
+    ids: &mut HashMap<std::sync::Arc<str>, u32>,
+    url: &str,
+) -> u32 {
+    if let Some(&id) = ids.get(url) {
+        return id;
+    }
+    let id = u32::try_from(urls.len()).unwrap_or(u32::MAX);
+    let a: std::sync::Arc<str> = std::sync::Arc::from(url);
+    urls.push(std::sync::Arc::clone(&a));
+    ids.insert(a, id);
+    id
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn page_text_is_kept_to_64_kb_at_a_character_boundary() {
+        let long = "é".repeat(40_000); // 80,000 bytes
+        let mut ix = Index::new();
+        ix.upsert_document(
+            "https://a.example/",
+            DocFields {
+                title: "t",
+                body: &long,
+                ..DocFields::default()
+            },
+        );
+        let kept = &ix.get_doc("https://a.example/").unwrap().body;
+        assert!(kept.len() <= MAX_BODY_BYTES && kept.len() > MAX_BODY_BYTES - 4);
+        assert!(kept.chars().all(|c| c == 'é'));
+        // an index stored before the cap is cut when it is loaded
+        let mut old = Document {
+            id: 7,
+            url: "https://b.example/".into(),
+            body: long.clone(),
+            ..Document::default()
+        };
+        old.title = "t".into();
+        let mut ix2 = Index::new();
+        ix2.put_stored_doc(old);
+        assert!(ix2.get_doc("https://b.example/").unwrap().body.len() <= MAX_BODY_BYTES);
+        assert_eq!(cap_body("short"), "short");
+    }
+
+    #[test]
+    fn links_keep_each_address_once() {
+        let mut ix = Index::new();
+        let nav: Vec<(String, bool)> = (0..3)
+            .map(|i| (format!("https://a.example/nav/{i}"), true))
+            .collect();
+        for p in 0..50 {
+            ix.add_links(&format!("https://a.example/p{p}"), &nav);
+        }
+        assert_eq!(ix.stats().links, 150);
+        assert_eq!(ix.link_urls.len(), 53);
+        let mut e: Vec<_> = ix
+            .link_edges()
+            .filter(|(s, _, _)| *s == "https://a.example/p0")
+            .collect();
+        e.sort_unstable();
+        assert_eq!(
+            e[0],
+            ("https://a.example/p0", "https://a.example/nav/0", true)
+        );
+    }
 
     #[test]
     fn a_page_is_recrawled_by_how_long_it_had_gone_unchanged() {

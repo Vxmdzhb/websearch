@@ -554,10 +554,10 @@ impl SegmentedIndex {
             }
         }
         for edge in &log.links {
-            if let Some(internal) = index.link_internal(edge) {
+            if let Some((src, dst, internal)) = index.link_internal(*edge) {
                 batch.put(IndexRecord::Link {
-                    src: edge.0.clone(),
-                    dst: edge.1.clone(),
+                    src: src.to_string(),
+                    dst: dst.to_string(),
                     internal,
                 });
             }
